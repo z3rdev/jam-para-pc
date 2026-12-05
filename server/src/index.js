@@ -204,6 +204,7 @@ function handle(ws, msg) {
     send(ws, { t: 'joined', code: room.code, you: uid });
     send(ws, { t: 'chat:history', messages: room.chat });
     room.changed();
+    notifyWatchers(room); // liga (dono entrou) ou muda quantas pessoas estão nela
     return;
   }
 
@@ -220,6 +221,9 @@ function handle(ws, msg) {
       if (r && r.saved) list.push(lobbyInfo(r, false));
       else missing.push(c);
     }
+    // Guarda o que este PC está olhando: quando uma dessas Jams ligar/desligar, avisa na hora.
+    ctx.watch = new Set(list.map((x) => x.code));
+    ctx.watchUid = uid;
     return send(ws, { t: 'lobby', rooms: list, missing });
   }
 
@@ -377,6 +381,16 @@ function denied(ws, text) {
   send(ws, { t: 'error', error: text || 'Só o anfitrião pode controlar esta Jam' });
 }
 
+// Avisa quem está com a lista de Jams salvas aberta (fora de Jam) que esta mudou: ligou, desligou, gente entrou.
+function notifyWatchers(room) {
+  if (!room.saved) return;
+  for (const c of wss.clients) {
+    const x = c.ctx;
+    if (!x || x.room || !x.watch || !x.watch.has(room.code)) continue;
+    send(c, { t: 'lobby:update', room: lobbyInfo(room, room.saved.ownerUid === x.watchUid) });
+  }
+}
+
 function lobbyInfo(r, mine) {
   const online = [...r.members.values()].filter((m) => m.ws).length;
   const it = r.playback.item;
@@ -396,6 +410,7 @@ function turnOff(room, reason) {
   room.members.clear();
   room.emptySince = Date.now();
   room.changed();
+  notifyWatchers(room);
 }
 
 function leave(ws, explicit) {
@@ -410,6 +425,7 @@ function leave(ws, explicit) {
   }
   if (explicit) send(ws, { t: 'left' });
   room.changed();
+  notifyWatchers(room);
 }
 
 // ---------- manutenção ----------

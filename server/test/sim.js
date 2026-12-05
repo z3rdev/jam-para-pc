@@ -252,6 +252,26 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
   console.log('remover da Jam ok');
   caio.ws.close();
 
+  // desligar e religar: quem olha a lista fica sabendo na hora
+  {
+    const owner = host.state.saved.ownerUid === host.uid ? host : guest;
+    const other = owner === host ? guest : host;
+    owner.send({ t: 'room:off' });
+    await sleep(100);
+    assert(other.msgs.some((m) => m.t === 'kicked' && m.off), 'convidado sai quando desliga');
+    other.send({ t: 'lobby', uid: other.uid, codes: [code] });
+    await sleep(80);
+    const before = other.msgs.filter((m) => m.t === 'lobby').pop();
+    assert(before.rooms.some((r) => r.code === code && !r.active), 'lista mostra desligada');
+    owner.send({ t: 'join', code, uid: owner.uid, name: owner.name });
+    await sleep(100);
+    const upd = other.msgs.filter((m) => m.t === 'lobby:update').pop();
+    assert(upd && upd.room.code === code && upd.room.active, 'lista recebe "ligada" na hora');
+    other.send({ t: 'join', code, uid: other.uid, name: other.name });
+    await sleep(80);
+    console.log('desligar e religar avisa quem está na lista ok');
+  }
+
   // recomendação do Spotify no fim da fila
   {
     const { Room } = require('../src/room');

@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.5.9
+// VERSION: 1.6.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.5.9';
+  const JAM_VERSION = '1.6.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -89,6 +89,12 @@
     set syncRemote(v) {
       LS.set(KEY('syncRemote'), v ? 'true' : 'false');
     },
+    get offRoom() {
+      return LS.get(KEY('offRoom')) || '';
+    },
+    set offRoom(v) {
+      LS.set(KEY('offRoom'), v || '');
+    },
     get lastRoom() {
       return LS.get(KEY('room')) || '';
     },
@@ -146,6 +152,20 @@
     saving: false, // mostrando o campo "nome da Jam"
     confirmOff: false,
   };
+
+  // Estávamos numa Jam salva quando o dono desligou: quando ela religar (até 12 h), entra sozinho.
+  function rejoinIfBack(j) {
+    let off = null;
+    try {
+      off = JSON.parse(cfg.offRoom || 'null');
+    } catch {}
+    if (!off || off.code !== j.code || !j.active || inJam() || S.wantRoom) return;
+    cfg.offRoom = '';
+    if (Date.now() - off.at > 12 * 3600e3) return;
+    notify(`Jam: "${j.name}" foi ligada de novo, entrando`);
+    S.wantRoom = j.code;
+    send({ t: 'join', code: j.code, uid: cfg.uid, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
+  }
 
   function requestLobby() {
     send({ t: 'lobby', uid: cfg.uid, codes: cfg.savedJams.map((j) => j.code) });
@@ -298,6 +318,7 @@
         }
         S.wantRoom = msg.code;
         cfg.lastRoom = msg.code;
+        cfg.offRoom = ''; // entrou numa Jam: esquece a que estava esperando religar
         return;
       case 'chat:history':
         S.chat = Array.isArray(msg.messages) ? msg.messages : [];
@@ -322,6 +343,19 @@
         const missing = new Set(msg.missing || []);
         if (missing.size) cfg.savedJams = cfg.savedJams.filter((j) => !missing.has(j.code));
         S.lobby = msg.rooms || [];
+        for (const j of S.lobby) rejoinIfBack(j);
+        if (!inJam()) render();
+        return;
+      }
+      case 'lobby:update': {
+        // Uma Jam salva da lista mudou (ligou, desligou, gente entrou): atualiza sem precisar recarregar.
+        const j = msg.room;
+        if (!j || !j.code) return;
+        const list = (S.lobby || []).filter((x) => x.code !== j.code);
+        const idx = (S.lobby || []).findIndex((x) => x.code === j.code);
+        list.splice(idx < 0 ? list.length : idx, 0, j);
+        S.lobby = list;
+        rejoinIfBack(j);
         if (!inJam()) render();
         return;
       }
@@ -363,6 +397,8 @@
         render();
         return;
       case 'kicked':
+        // Jam salva desligada pelo dono: lembra dela para entrar sozinho quando ela religar.
+        if (msg.off && S.room) cfg.offRoom = JSON.stringify({ code: S.room.code, at: Date.now() });
         S.room = null;
         S.wantRoom = '';
         cfg.lastRoom = '';
