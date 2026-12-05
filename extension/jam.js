@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.5.8
+// VERSION: 1.5.9
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.5.8';
+  const JAM_VERSION = '1.5.9';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -157,6 +157,29 @@
   }
 
   const serverNow = () => Date.now() + S.clockOffset;
+
+  // Posição do player. Em outro aparelho (Spotify Connect) o Spotify estima a posição com o
+  // horário que vem do celular/servidores do Spotify contra o relógio DESTE PC: se o relógio do
+  // Windows estiver errado (ex.: 2 s atrasado), a posição sai errada pelo mesmo tanto e a Jam
+  // deixaria o celular sempre adiantado/atrasado. Descobrimos em qual relógio vêm os horários
+  // (watchTimestamps) e, se for o "de verdade", usamos o relógio da Jam (sincronizado) no lugar.
+  const progress = () => {
+    const v = P.getProgress();
+    if (S.device && (S.tsVotes || 0) >= 1 && P.isPlaying()) return v + S.clockOffset;
+    return v;
+  };
+  function watchTimestamps() {
+    if (!S.device) return;
+    const ts = Number((P.data || {}).timestamp);
+    if (!ts || ts === S.lastTs) return;
+    S.lastTs = ts;
+    // Estado novo acabou de chegar: no relógio certo, o horário dele é "agora" menos o atraso da rede.
+    const ok = (d) => d >= -200 && d <= 1500;
+    const local = ok(Date.now() - ts);
+    const real = ok(serverNow() - ts);
+    if (local === real) return; // relógios quase iguais (não faz diferença) ou estado velho
+    S.tsVotes = Math.max(-3, Math.min(3, (S.tsVotes || 0) + (real ? 1 : -1)));
+  }
   const isHost = () => S.room && S.room.hostUid === cfg.uid;
   // Permissões: anfitrião e co-anfitriões podem tudo; convidados dependem do que o anfitrião ligou.
   const isCohost = () => !!S.room && (isHost() || (S.room.cohosts || []).includes(cfg.uid));
@@ -218,6 +241,7 @@
   }
 
   function send(msg) {
+    if (msg.t === 'join' || msg.t === 'create') msg.ver = JAM_VERSION; // os outros veem quem está desatualizado
     if (S.ws && S.ws.readyState === 1) {
       S.ws.send(JSON.stringify(msg));
       return true;
@@ -259,6 +283,7 @@
         return onPong(msg);
       case 'hello':
         // O servidor conta qual é a versão mais nova da extensão.
+        S.serverExt = msg.ext || null;
         if (msg.ext && newerVersion(msg.ext, JAM_VERSION) && S.latest !== msg.ext) {
           S.latest = msg.ext;
           notify(`Jam: versão nova disponível (v${msg.ext}). Abra o instalador e clique em Atualizar.`);
@@ -465,7 +490,7 @@
     const it = itemFromPlayer();
     if (!it) return false;
     S.autoplaySent = uri;
-    send({ t: 'autoplay', item: it, playing: P.isPlaying(), pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+    send({ t: 'autoplay', item: it, playing: P.isPlaying(), pos: Math.round(progress()), at: Math.round(serverNow()) });
     return true;
   }
 
@@ -605,8 +630,11 @@
       if (P.isPlaying()) localPause();
       // Parada no fim (fila acabou): fica 1 s antes do fim, senão o Spotify pula para outra música.
       const stopAt = dur ? Math.min(p.positionMs, dur - 1000) : p.positionMs;
-      if (!P.isPlaying() && Math.abs(P.getProgress() - stopAt) > 60) {
+      const ps = S.pausedSeek;
+      const fresh = ps && ps.target === Math.round(stopAt) && Date.now() - ps.at < (S.device ? 2500 : 1000);
+      if (!P.isPlaying() && Math.abs(progress() - stopAt) > 60 && !fresh) {
         guard();
+        S.pausedSeek = { target: Math.round(stopAt), at: Date.now() };
         P.seek(Math.max(0, Math.round(stopAt)));
       }
       S.drift = null;
@@ -622,7 +650,7 @@
       }
       S.wasPlaying = false;
       if (P.isPlaying()) localPause();
-      if (Math.abs(P.getProgress() - p.positionMs) > 300) localSeek(p.positionMs);
+      if (Math.abs(progress() - p.positionMs) > 300) localSeek(p.positionMs);
       S.startTimer = setTimeout(() => {
         localSeek(Math.max(0, expectedPosition()) + lat());
         localPlay();
@@ -636,7 +664,7 @@
     const nextQ = S.room.queue[0];
     const ldur = P.getDuration();
     if (p.playing && nextQ && P.isPlaying() && ldur > 0 && S.preloadFor !== p.item.id) {
-      const left = ldur - P.getProgress();
+      const left = ldur - progress();
       if (left < 1500) {
         S.preloadFor = p.item.id;
         const itemId = p.item.id;
@@ -651,7 +679,7 @@
       }
     } else if (p.playing && !nextQ && !letAutoplay() && P.isPlaying() && ldur > 0 && S.preloadFor !== p.item.id) {
       // Fila vazia: pausa um instante antes do fim, senão o Spotify emenda uma recomendação.
-      const left = ldur - P.getProgress();
+      const left = ldur - progress();
       if (left < 1500) {
         S.preloadFor = p.item.id;
         const itemId = p.item.id;
@@ -674,7 +702,7 @@
       const nearEnd = dur && expected >= dur - 2000;
       if (S.wasPlaying && !ourIntent(false, 4000) && !nearEnd && Date.now() - S.loadingSince > 4000) {
         S.wasPlaying = false;
-        send({ t: 'cmd', op: 'pause', pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+        send({ t: 'cmd', op: 'pause', pos: Math.round(progress()), at: Math.round(serverNow()) });
         return;
       }
       if (ourIntent(true, 1500)) return; // acabou de mandar tocar: dá tempo do player reagir
@@ -685,7 +713,7 @@
     }
     S.wasPlaying = true;
 
-    const drift = P.getProgress() - expected;
+    const drift = progress() - expected;
     S.drift = drift;
 
     // Posição bem longe da sala sem a Jam ter mexido: a pessoa pulou/voltou a música (no PC ou no
@@ -701,7 +729,7 @@
       !nearRoomEnd(3000) &&
       canControl()
     ) {
-      const ms = Math.round(P.getProgress());
+      const ms = Math.round(progress());
       S.lastSeekAt = Date.now(); // não repete enquanto o servidor responde
       S.awaitSeekUntil = Date.now() + 2000;
       S.resumeCheck = null;
@@ -750,6 +778,7 @@
   // Loop de correção.
   setInterval(() => {
     checkDevice();
+    watchTimestamps();
     if (!inJam() || S.remote) return;
     if (detectUserSeek()) return;
     if (Date.now() < (S.awaitSeekUntil || 0)) return; // pulo da pessoa enviado: espera a sala responder
@@ -761,7 +790,7 @@
   // ---------------- ações locais viram comandos da sala ----------------
   function detectUserSeek() {
     const t = Date.now();
-    const p = P.getProgress();
+    const p = progress();
     const last = S.lastTick;
     S.lastTick = { t, p };
     if (!last.t || t < S.guardUntil || !S.room.playback.playing || !P.isPlaying() || nearRoomEnd(3000)) return;
@@ -790,7 +819,7 @@
     // Pausar sempre vale para todos; voltar a tocar depende da permissão.
     // Manda a posição e o instante exatos: o PC de quem apertou já está certo e não leva correção.
     if (!localPlaying || canControl())
-      send({ t: 'cmd', op: localPlaying ? 'play' : 'pause', pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+      send({ t: 'cmd', op: localPlaying ? 'play' : 'pause', pos: Math.round(progress()), at: Math.round(serverNow()) });
     else {
       notify('Jam: só o anfitrião controla a reprodução');
       applySync(true);
@@ -1130,6 +1159,7 @@
   #jam-panel .pacts .confirm:not(.danger){background:var(--jam-green)}
   #jam-panel .pacts .confirm:hover{color:#000;filter:brightness(1.1)}
   #jam-panel .tag.co{background:#509bf5}
+  #jam-panel .tag.old{background:#ffa42b}
   #jam-panel .update.away{background:rgba(245,197,24,.1);border-color:rgba(245,197,24,.4)}
   #jam-panel .update{display:flex;align-items:center;gap:10px;justify-content:space-between;background:rgba(30,215,96,.12);border:1px solid rgba(30,215,96,.35);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
   `;
@@ -1576,7 +1606,15 @@
                 : '';
             return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name)}<div class="t"><div class="n">${esc(m.name)}${
               m.uid === cfg.uid ? ' <span class="muted">(você)</span>' : ''
-            }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}</div><div class="muted">${
+            }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}${
+              !m.online
+                ? ''
+                : !m.ver
+                ? '<span class="tag old" title="Extensão antiga: pode ficar fora de sincronia. Peça para atualizar pelo instalador.">versão antiga</span>'
+                : S.serverExt && newerVersion(S.serverExt, m.ver)
+                ? `<span class="tag old" title="Tem versão nova (v${esc(S.serverExt)}). Peça para atualizar pelo instalador.">v${esc(m.ver)}</span>`
+                : ''
+            }</div><div class="muted">${
               !m.online
                 ? 'offline'
                 : m.device && !m.synced
@@ -1621,10 +1659,17 @@
         <label class="perm"><span><b>Sincronizar quando tocar em outro aparelho</b><span class="muted small">Se o som estiver saindo no celular ou na TV (Spotify Connect), este PC continua mandando na música e mantém a Jam junta. Desligado: a Jam para de mexer até você tocar pelo PC de novo.</span></span><input type="checkbox" class="sw" id="jam-syncremote" ${
           cfg.syncRemote ? 'checked' : ''
         }></label>
+        ${
+          Math.abs(S.clockOffset) > 1000
+            ? `<p class="small" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:#2a2a2a;color:#fff">O relógio do Windows está ${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s ${
+                S.clockOffset > 0 ? 'atrasado' : 'adiantado'
+              }. A Jam compensa sozinha, mas vale acertar: Configurações → Hora e idioma → Data e hora → <b>Sincronizar agora</b>.</p>`
+            : ''
+        }
         <h3>Ajuste fino de atraso</h3>
         <p class="muted small">Use se o seu som sai atrasado (ex.: fone bluetooth). Valor positivo adianta a sua reprodução.</p>
         <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
-        <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
+        <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · relógio do PC: ${S.clockOffset >= 0 ? '−' : '+'}${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
         ${serverBox}`;
     }
 

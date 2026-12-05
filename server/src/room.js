@@ -94,6 +94,7 @@ class Room {
         online: !!m.ws,
         device: m.device || null,
         synced: !!m.synced,
+        ver: m.ver || null,
       })),
       playback: this.playback,
       queue: this.queue,

@@ -195,7 +195,8 @@ function handle(ws, msg) {
       existing.ws.close();
     }
     const device = typeof msg.device === 'string' ? msg.device.slice(0, 60) : null;
-    room.members.set(uid, { uid, name, ws, drift: null, lastSeen: Date.now(), device, synced: !!(device && msg.synced) });
+    const ver = typeof msg.ver === 'string' && /^\d+\.\d+\.\d+$/.test(msg.ver) ? msg.ver : null;
+    room.members.set(uid, { uid, name, ws, drift: null, lastSeen: Date.now(), device, synced: !!(device && msg.synced), ver });
     room.emptySince = null;
     if (room.saved && room.saved.ownerUid === uid) room.hostUid = uid; // o dono volta a ser o anfitrião
     ctx.uid = uid;
@@ -459,7 +460,7 @@ setInterval(() => {
     // atualização leve da sincronia de cada membro
     broadcast(room, {
       t: 'members',
-      members: [...room.members.values()].map((m) => ({ uid: m.uid, name: m.name, drift: m.drift, online: !!m.ws, device: m.device || null, synced: !!m.synced })),
+      members: [...room.members.values()].map((m) => ({ uid: m.uid, name: m.name, drift: m.drift, online: !!m.ws, device: m.device || null, synced: !!m.synced, ver: m.ver || null })),
     });
   }
 }, 2000);
