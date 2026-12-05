@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.5.6
+// VERSION: 1.5.7
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.5.6';
+  const JAM_VERSION = '1.5.7';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -82,6 +82,13 @@
     set offset(v) {
       LS.set(KEY('offset'), String(v));
     },
+    // Tocando em outro aparelho (celular, TV) pelo Spotify Connect: segue sincronizando por este PC.
+    get syncRemote() {
+      return LS.get(KEY('syncRemote')) !== 'false';
+    },
+    set syncRemote(v) {
+      LS.set(KEY('syncRemote'), v ? 'true' : 'false');
+    },
     get lastRoom() {
       return LS.get(KEY('room')) || '';
     },
@@ -126,6 +133,8 @@
     loadingSince: 0,
     lastSeekAt: 0,
     seekLatency: 80, // ms aprendidos: quanto o seek "chega atrasado"
+    remoteLatency: 250, // o mesmo, quando o som sai em outro aparelho (comando vai pela internet)
+    device: null, // nome do aparelho do Spotify Connect que está tocando (null = este PC)
     startTimer: null,
     drift: null,
     lastTick: { t: 0, p: 0 },
@@ -185,7 +194,7 @@
       S.reconnectDelay = 1000;
       S.clockSamples = [];
       burstClockSync();
-      if (S.wantRoom) send({ t: 'join', code: S.wantRoom, uid: cfg.uid, name: myName(), device: S.remote || null });
+      if (S.wantRoom) send({ t: 'join', code: S.wantRoom, uid: cfg.uid, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
       requestLobby();
       render();
     };
@@ -426,7 +435,7 @@
   const autoplayOn = () => !!S.room && (S.room.settings || {}).autoplay !== false;
   function autoplayLeader() {
     const ms = (S.room && S.room.members) || [];
-    const ok = (m) => m.online && !m.device;
+    const ok = (m) => m.online && (!m.device || m.synced);
     const l = ms.find((m) => m.uid === S.room.hostUid && ok(m)) || ms.find(ok);
     return !!l && l.uid === cfg.uid;
   }
@@ -478,12 +487,14 @@
     }, Math.max(0, fireIn));
   }
 
+  const lat = () => (S.device ? S.remoteLatency : S.seekLatency);
   const DRIFT_TOLERANCE = 120; // ms: abaixo disso não mexe (seek tem custo audível)
   const SEEK_COOLDOWN = 2000;
   const FINE_TOLERANCE = 35; // ms: erro pequeno e estável que vale um ajuste fino
 
   // Spotify Connect: com a mesma conta tocando no celular/TV, o player deste PC passa a controlar
-  // aquele aparelho. Nesse caso a Jam não pode mexer em nada, senão briga com quem está no celular.
+  // aquele aparelho. Com "sincronizar em outro aparelho" ligado, a Jam segue mandando nele daqui
+  // (o som sai lá). Desligado, a Jam não mexe em nada (S.remote), para não brigar com o celular.
   function remoteDevice() {
     try {
       const a = Spicetify.Platform.ConnectAPI.state.activeDevice;
@@ -491,20 +502,27 @@
     } catch {}
     return null;
   }
-  function checkDevice() {
+  function checkDevice(force) {
     const r = remoteDevice();
-    if (r === S.remote) return;
-    const was = S.remote;
-    S.remote = r;
+    const key = `${r}|${cfg.syncRemote}`;
+    if (key === S.deviceKey && !force) return;
+    const first = S.deviceKey == null;
+    S.deviceKey = key;
+    const wasDevice = S.device;
+    const wasRemote = S.remote;
+    S.device = r;
+    S.remote = r && !cfg.syncRemote ? r : null;
     S.wasPlaying = false;
     S.drift = null;
+    S.smallDriftTicks = 0;
     if (inJam()) {
-      send({ t: 'away', device: r });
-      if (r) notify(`Jam pausada neste PC: você está ouvindo em ${r}. Toque de novo pelo PC para voltar a sincronizar.`);
-      else if (was) {
-        notify('Jam: de volta neste PC, sincronizando');
-        applySync(true);
+      send({ t: 'away', device: r, synced: !!(r && cfg.syncRemote) });
+      if (!first) {
+        if (S.remote) notify(`Jam pausada neste PC: você está ouvindo em ${r}. Toque de novo pelo PC para voltar a sincronizar.`);
+        else if (r && r !== wasDevice) notify(`Jam: tocando em ${r}, continua sincronizado por este PC`);
+        else if (!r && (wasDevice || wasRemote)) notify('Jam: de volta neste PC, sincronizando');
       }
+      if (!S.remote) applySync(true);
     }
     render();
   }
@@ -582,7 +600,7 @@
       if (P.isPlaying()) localPause();
       if (Math.abs(P.getProgress() - p.positionMs) > 300) localSeek(p.positionMs);
       S.startTimer = setTimeout(() => {
-        localSeek(Math.max(0, expectedPosition()) + S.seekLatency);
+        localSeek(Math.max(0, expectedPosition()) + lat());
         localPlay();
       }, Math.max(0, -expected - 40));
       return;
@@ -635,7 +653,7 @@
         return;
       }
       if (ourIntent(true, 1500)) return; // acabou de mandar tocar: dá tempo do player reagir
-      localSeek(expected + S.seekLatency);
+      localSeek(expected + lat());
       localPlay();
       return;
     }
@@ -647,18 +665,22 @@
     // Mede o resultado do último seek para aprender a latência do seek deste PC.
     if (S.pendingSeekCheck && Date.now() - S.pendingSeekCheck.at > 1200) {
       const err = -drift; // positivo = ficamos atrás
-      S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
+      if (S.device) S.remoteLatency = Math.max(0, Math.min(1500, S.remoteLatency + err * 0.5));
+      else S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
       S.pendingSeekCheck = null;
     }
 
-    if (Math.abs(drift) > DRIFT_TOLERANCE && Date.now() - S.lastSeekAt > SEEK_COOLDOWN) {
-      localSeek(expected + S.seekLatency);
+    // Em outro aparelho o comando vai pela internet e a posição chega com atraso: tolera mais.
+    const tol = S.device ? 300 : DRIFT_TOLERANCE;
+    const cool = S.device ? 6000 : SEEK_COOLDOWN;
+    if (Math.abs(drift) > tol && Date.now() - S.lastSeekAt > cool) {
+      localSeek(expected + lat());
       S.smallDriftTicks = 0;
-    } else if (Math.abs(drift) > FINE_TOLERANCE) {
+    } else if (!S.device && Math.abs(drift) > FINE_TOLERANCE) {
       // Erro pequeno mas constante: corrige uma vez, com calma, já usando a latência aprendida.
       S.smallDriftTicks = (S.smallDriftTicks || 0) + 1;
       if (S.smallDriftTicks >= 8 && Date.now() - S.lastSeekAt > 15000) {
-        localSeek(expected + S.seekLatency);
+        localSeek(expected + lat());
         S.smallDriftTicks = 0;
       }
     } else S.smallDriftTicks = 0;
@@ -1373,6 +1395,8 @@
       (S.connected ? '' : `<p class="warn">Sem conexão com o servidor. Tentando de novo…</p>`) +
       (S.remote && inJam()
         ? `<div class="update away"><span>Você está ouvindo em <b>${esc(S.remote)}</b>. A Jam não mexe nesse aparelho; toque pelo PC para voltar a sincronizar.</span></div>`
+        : S.device && inJam()
+        ? `<div class="update away"><span>Tocando em <b>${esc(S.device)}</b>. A Jam continua sincronizada por este PC; deixe o Spotify do PC aberto.</span></div>`
         : '') +
       (S.latest
         ? `<div class="update"><span>Versão nova da Jam: <b>v${esc(S.latest)}</b> (você tem v${JAM_VERSION})</span><button class="b g s" data-a="update">Baixar</button></div>`
@@ -1486,7 +1510,11 @@
             return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name)}<div class="t"><div class="n">${esc(m.name)}${
               m.uid === cfg.uid ? ' <span class="muted">(você)</span>' : ''
             }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}</div><div class="muted">${
-              !m.online ? 'offline' : m.device ? `<span class="dot" style="background:#777"></span>ouvindo em ${esc(m.device)} (fora da sincronia)` : `<span class="dot" style="background:${st.color}"></span>${st.txt}`
+              !m.online
+                ? 'offline'
+                : m.device && !m.synced
+                ? `<span class="dot" style="background:#777"></span>ouvindo em ${esc(m.device)} (fora da sincronia)`
+                : `<span class="dot" style="background:${st.color}"></span>${st.txt}${m.device ? ` · no ${esc(m.device)}` : ''}`
             }</div></div>${roleBtns}</div></div>`;
           })
           .join('') +
@@ -1522,10 +1550,14 @@
                <p class="muted small" style="margin-top:6px">Se deixar de salvar, ela vira uma Jam comum e some depois de 6 h vazia.</p>`
             : ''
         }
+        <h3>Outro aparelho</h3>
+        <label class="perm"><span><b>Sincronizar quando tocar em outro aparelho</b><span class="muted small">Se o som estiver saindo no celular ou na TV (Spotify Connect), este PC continua mandando na música e mantém a Jam junta. Desligado: a Jam para de mexer até você tocar pelo PC de novo.</span></span><input type="checkbox" class="sw" id="jam-syncremote" ${
+          cfg.syncRemote ? 'checked' : ''
+        }></label>
         <h3>Ajuste fino de atraso</h3>
         <p class="muted small">Use se o seu som sai atrasado (ex.: fone bluetooth). Valor positivo adianta a sua reprodução.</p>
         <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
-        <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · ajuste aprendido: ${Math.round(S.seekLatency)} ms · ping: ${S.rtt} ms</div>
+        <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
         ${serverBox}`;
     }
 
@@ -1777,6 +1809,10 @@
     }
   });
   panel.addEventListener('change', (e) => {
+    if (e.target.id === 'jam-syncremote') {
+      cfg.syncRemote = e.target.checked;
+      checkDevice(true);
+    }
     if (e.target.id === 'jam-autoplay') send({ t: 'settings', autoplay: e.target.checked });
     if (e.target.id === 'jam-guests') send({ t: 'settings', guestsControl: e.target.checked });
     if (e.target.dataset && e.target.dataset.perm) send({ t: 'settings', perms: { [e.target.dataset.perm]: e.target.checked } });

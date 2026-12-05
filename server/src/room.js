@@ -93,6 +93,7 @@ class Room {
         drift: m.drift,
         online: !!m.ws,
         device: m.device || null,
+        synced: !!m.synced,
       })),
       playback: this.playback,
       queue: this.queue,

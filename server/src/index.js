@@ -195,7 +195,7 @@ function handle(ws, msg) {
       existing.ws.close();
     }
     const device = typeof msg.device === 'string' ? msg.device.slice(0, 60) : null;
-    room.members.set(uid, { uid, name, ws, drift: null, lastSeen: Date.now(), device });
+    room.members.set(uid, { uid, name, ws, drift: null, lastSeen: Date.now(), device, synced: !!(device && msg.synced) });
     room.emptySince = null;
     if (room.saved && room.saved.ownerUid === uid) room.hostUid = uid; // o dono volta a ser o anfitrião
     ctx.uid = uid;
@@ -234,6 +234,7 @@ function handle(ws, msg) {
     case 'away': // a pessoa está ouvindo em outro aparelho (celular, TV): fora da sincronia
       if (me) {
         me.device = typeof msg.device === 'string' ? msg.device.slice(0, 60) : null;
+        me.synced = !!(me.device && msg.synced);
         me.drift = null;
         room.changed();
       }
@@ -458,7 +459,7 @@ setInterval(() => {
     // atualização leve da sincronia de cada membro
     broadcast(room, {
       t: 'members',
-      members: [...room.members.values()].map((m) => ({ uid: m.uid, name: m.name, drift: m.drift, online: !!m.ws, device: m.device || null })),
+      members: [...room.members.values()].map((m) => ({ uid: m.uid, name: m.name, drift: m.drift, online: !!m.ws, device: m.device || null, synced: !!m.synced })),
     });
   }
 }, 2000);
