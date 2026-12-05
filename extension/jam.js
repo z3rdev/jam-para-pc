@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.5.7
+// VERSION: 1.5.8
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.5.7';
+  const JAM_VERSION = '1.5.8';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -313,6 +313,12 @@
         S.receivedAt = Date.now();
         const uri = S.room.playback.item && S.room.playback.item.uri;
         if (uri !== prevUri && S.loadingUri !== uri) S.loadingUri = null;
+        S.awaitSeekUntil = 0; // a sala respondeu: aplica o estado novo
+        {
+          const pb = S.room.playback || {};
+          const key = `${pb.item && pb.item.id}|${pb.playing}|${pb.positionMs}|${pb.at}`;
+          if (key !== S.playbackKey) (S.playbackKey = key), (S.playbackAt = Date.now()); // a sala mudou de posição
+        }
         applySync(true);
         scheduleLocalEnd();
         render();
@@ -386,11 +392,17 @@
   }
 
   // O que a própria Jam mandou o player fazer por último. Play/pause que não bate com isso foi a pessoa.
+  // Guarda o último play e o último pause que a Jam mandou, separados: o evento de um pause nosso
+  // pode chegar depois do play seguinte e ainda assim é nosso, não da pessoa.
   function intend(what) {
     S.intent = what;
     S.intentAt = Date.now();
+    (S.intents = S.intents || {})[what] = Date.now();
   }
-  const ourIntent = (playing, ms = 2500) => S.intent && Date.now() - S.intentAt < ms && (S.intent === 'play') === playing;
+  const ourIntent = (playing, ms = 2500) => {
+    const at = S.intents && S.intents[playing ? 'play' : 'pause'];
+    return !!at && Date.now() - at < ms;
+  };
   const playerReady = () => !!(Spicetify.Player && Spicetify.Player.origin);
   function localPlay() {
     if (!playerReady()) return;
@@ -488,6 +500,9 @@
   }
 
   const lat = () => (S.device ? S.remoteLatency : S.seekLatency);
+  const markResume = () => {
+    if (S.device) S.resumeCheck = { at: Date.now(), left: 2 };
+  };
   const DRIFT_TOLERANCE = 120; // ms: abaixo disso não mexe (seek tem custo audível)
   const SEEK_COOLDOWN = 2000;
   const FINE_TOLERANCE = 35; // ms: erro pequeno e estável que vale um ajuste fino
@@ -511,6 +526,7 @@
     const wasDevice = S.device;
     const wasRemote = S.remote;
     S.device = r;
+    S.deviceAt = Date.now();
     S.remote = r && !cfg.syncRemote ? r : null;
     S.wasPlaying = false;
     S.drift = null;
@@ -522,7 +538,10 @@
         else if (r && r !== wasDevice) notify(`Jam: tocando em ${r}, continua sincronizado por este PC`);
         else if (!r && (wasDevice || wasRemote)) notify('Jam: de volta neste PC, sincronizando');
       }
-      if (!S.remote) applySync(true);
+      if (!S.remote) {
+        markResume();
+        applySync(true);
+      }
     }
     render();
   }
@@ -596,12 +615,18 @@
 
     // Início agendado no futuro: fica parado no ponto certo e dispara exatamente na hora.
     if (expected < 0) {
+      // Já tocando esta faixa (ex.: alguém pulou para outro ponto): sem pause/play, só acerta na hora.
+      if (P.isPlaying() && -expected < 1500) {
+        S.startTimer = setTimeout(() => localSeek(Math.max(0, expectedPosition()) + lat()), Math.max(0, -expected - 40));
+        return;
+      }
       S.wasPlaying = false;
       if (P.isPlaying()) localPause();
       if (Math.abs(P.getProgress() - p.positionMs) > 300) localSeek(p.positionMs);
       S.startTimer = setTimeout(() => {
         localSeek(Math.max(0, expectedPosition()) + lat());
         localPlay();
+        markResume();
       }, Math.max(0, -expected - 40));
       return;
     }
@@ -655,6 +680,7 @@
       if (ourIntent(true, 1500)) return; // acabou de mandar tocar: dá tempo do player reagir
       localSeek(expected + lat());
       localPlay();
+      markResume();
       return;
     }
     S.wasPlaying = true;
@@ -662,17 +688,52 @@
     const drift = P.getProgress() - expected;
     S.drift = drift;
 
+    // Posição bem longe da sala sem a Jam ter mexido: a pessoa pulou/voltou a música (no PC ou no
+    // celular). Vira um seek da sala, em vez de a Jam puxar de volta. Pelo relógio da sala, não pelo
+    // tick anterior: no celular o player às vezes some por um instante e o pulo se perderia.
+    if (
+      Math.abs(drift) > 2500 &&
+      Date.now() >= S.guardUntil &&
+      Date.now() - S.lastSeekAt > 3000 &&
+      Date.now() - S.loadingSince > 4000 &&
+      Date.now() - (S.deviceAt || 0) > 5000 &&
+      Date.now() - (S.playbackAt || 0) > 3000 && // foi a sala que mudou: ainda estamos indo para lá
+      !nearRoomEnd(3000) &&
+      canControl()
+    ) {
+      const ms = Math.round(P.getProgress());
+      S.lastSeekAt = Date.now(); // não repete enquanto o servidor responde
+      S.awaitSeekUntil = Date.now() + 2000;
+      S.resumeCheck = null;
+      send({ t: 'cmd', op: 'seek', ms });
+      return;
+    }
+
     // Mede o resultado do último seek para aprender a latência do seek deste PC.
-    if (S.pendingSeekCheck && Date.now() - S.pendingSeekCheck.at > 1200) {
+    if (S.pendingSeekCheck && Date.now() - S.pendingSeekCheck.at > (S.device ? 1700 : 1200)) {
       const err = -drift; // positivo = ficamos atrás
       if (S.device) S.remoteLatency = Math.max(0, Math.min(1500, S.remoteLatency + err * 0.5));
       else S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
       S.pendingSeekCheck = null;
     }
 
+    // Outro aparelho logo depois do play: o celular começa alguns instantes depois do comando.
+    // Confere quando a posição dele já chegou e acerta até 2 vezes, sem esperar o intervalo normal.
+    if (S.device && S.resumeCheck) {
+      const rc = S.resumeCheck;
+      if (Date.now() - rc.at < 1800) return;
+      if (Math.abs(drift) > 120 && rc.left > 0) {
+        localSeek(expected + lat());
+        rc.left--;
+        rc.at = Date.now();
+        return;
+      }
+      S.resumeCheck = null;
+    }
+
     // Em outro aparelho o comando vai pela internet e a posição chega com atraso: tolera mais.
-    const tol = S.device ? 300 : DRIFT_TOLERANCE;
-    const cool = S.device ? 6000 : SEEK_COOLDOWN;
+    const tol = S.device ? 200 : DRIFT_TOLERANCE;
+    const cool = S.device ? 4000 : SEEK_COOLDOWN;
     if (Math.abs(drift) > tol && Date.now() - S.lastSeekAt > cool) {
       localSeek(expected + lat());
       S.smallDriftTicks = 0;
@@ -690,7 +751,8 @@
   setInterval(() => {
     checkDevice();
     if (!inJam() || S.remote) return;
-    detectUserSeek();
+    if (detectUserSeek()) return;
+    if (Date.now() < (S.awaitSeekUntil || 0)) return; // pulo da pessoa enviado: espera a sala responder
     applySync(false);
     if (S.drift != null) send({ t: 'report', drift: S.drift });
     renderSyncBadge();
@@ -706,7 +768,11 @@
     if (currentUri() !== (S.room.playback.item && S.room.playback.item.uri)) return;
     const jump = p - last.p - (t - last.t);
     if (Math.abs(jump) > 2000) {
-      if (canControl()) send({ t: 'cmd', op: 'seek', ms: p });
+      if (canControl()) {
+        send({ t: 'cmd', op: 'seek', ms: p });
+        S.awaitSeekUntil = Date.now() + 2000;
+        return true;
+      }
     }
   }
 
@@ -715,6 +781,7 @@
     const roomPlaying = S.room.playback.playing;
     const localPlaying = P.isPlaying();
     if (!localPlaying) S.wasPlaying = false;
+    if (localPlaying) markResume(); // play apertado no próprio celular: confere logo depois
     if (localPlaying === roomPlaying) return;
     // Recomendação do Spotify começando no fim da fila: quem decide é o sendAutoplay.
     if (localPlaying && letAutoplay() && roomEnded() && currentUri() !== (S.room.playback.item || {}).uri) return;
