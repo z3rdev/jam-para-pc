@@ -229,6 +229,27 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
   assert.strictEqual(host.state.hostUid, guest.uid);
   assert.deepStrictEqual(host.state.cohosts, [host.uid]);
   console.log('permissões separadas, co-anfitrião e passar anfitrião ok');
+  // remover da Jam: sai na hora e não volta por um tempo
+  const duda = client('Duda');
+  await duda.ready;
+  duda.send({ t: 'join', code, uid: duda.uid, name: duda.name });
+  await sleep(80);
+  assert(host.state.members.some((m) => m.uid === duda.uid));
+  duda.send({ t: 'kick', uid: guest.uid });
+  await sleep(50);
+  assert(host.state.members.some((m) => m.uid === guest.uid), 'convidado não remove ninguém');
+  guest.send({ t: 'kick', uid: host.uid });
+  await sleep(50);
+  assert(host.state.members.some((m) => m.uid === host.uid), 'dono da Jam salva não é removido');
+  guest.send({ t: 'kick', uid: duda.uid });
+  await sleep(80);
+  assert(duda.msgs.some((m) => m.t === 'kicked'), 'quem foi removido fica sabendo');
+  assert(!host.state.members.some((m) => m.uid === duda.uid), 'some da lista');
+  duda.send({ t: 'join', code, uid: duda.uid, name: duda.name });
+  await sleep(80);
+  assert(duda.msgs.some((m) => m.t === 'error' && m.code === 'kicked'), 'não volta na hora');
+  duda.ws.close();
+  console.log('remover da Jam ok');
   caio.ws.close();
 
   // recomendação do Spotify no fim da fila

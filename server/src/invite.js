@@ -97,8 +97,10 @@ function headTags(title, base, desc = 'Ouça junto no Spotify do PC, todo mundo 
 const STYLE = `<style>
   :root{color-scheme:dark}
   *{box-sizing:border-box}
-  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#121212;color:#fff;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:24px}
-  main{width:100%;max-width:440px}
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#121212;color:#fff;font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:24px 16px;overflow-x:hidden}
+  main{width:100%;max-width:440px;min-width:0}
+  @media (max-width:420px){.card{padding:22px 18px}h1{font-size:23px}}
   .card{background:#1db954;color:#000;border-radius:16px;padding:28px}
   .eyebrow{margin:0 0 6px;font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;opacity:.75}
   h1{margin:0 0 16px;font-size:26px;line-height:1.2}
@@ -236,7 +238,7 @@ ${STYLE}
   .brand img{width:48px;height:48px}
   .brand b{font-size:20px}
   form.join{display:flex;gap:8px;margin-top:4px}
-  form.join input{flex:1;min-width:0;font:700 18px/1 ui-monospace,Consolas,monospace;letter-spacing:.15em;text-transform:uppercase;background:rgba(0,0,0,.15);border:0;border-radius:999px;padding:12px 16px;color:#000}
+  form.join input{flex:1;min-width:0;width:100%;font:700 18px/1 ui-monospace,Consolas,monospace;letter-spacing:.15em;text-transform:uppercase;background:rgba(0,0,0,.15);border:0;border-radius:999px;padding:12px 16px;color:#000}
   form.join input::placeholder{color:rgba(0,0,0,.5);letter-spacing:.05em;font-family:system-ui,sans-serif;font-weight:600;text-transform:none;font-size:15px}
   form.join button{border:0;border-radius:999px;background:#000;color:#fff;font:inherit;font-weight:700;padding:0 18px;cursor:pointer}
   .feat{list-style:none;padding:0;margin:0}

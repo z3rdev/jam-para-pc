@@ -169,6 +169,11 @@ function handle(ws, msg) {
     } else {
       room = getRoom(msg.code);
       if (!room) return send(ws, { t: 'error', error: 'Sala não encontrada', code: 'notfound' });
+      // Removido pelo anfitrião: fica 10 min sem poder voltar (o dono da Jam salva sempre pode).
+      const banUntil = room.kicked && room.kicked.get(uid);
+      if (banUntil && banUntil > Date.now() && !(room.saved && room.saved.ownerUid === uid)) {
+        return send(ws, { t: 'error', code: 'kicked', error: 'O anfitrião tirou você desta Jam. Tente de novo mais tarde.' });
+      }
       if (!room.active) {
         // Jam salva desligada: só o dono liga (entrando nela).
         if (room.saved && room.saved.ownerUid === uid) {
@@ -273,6 +278,21 @@ function handle(ws, msg) {
     case 'autoplay':
       room.autoplay(msg.item, { pos: msg.pos, at: msg.at }, !!msg.playing);
       return;
+
+    case 'kick': { // anfitrião tira alguém da Jam
+      if (ctx.uid !== room.hostUid || msg.uid === ctx.uid || !room.members.has(msg.uid)) return denied(ws, 'Só o anfitrião tira pessoas da Jam');
+      if (room.saved && room.saved.ownerUid === msg.uid) return denied(ws, 'O dono da Jam salva não pode ser removido');
+      const m = room.members.get(msg.uid);
+      room.members.delete(msg.uid);
+      room.setCohost(msg.uid, false);
+      if (!room.kicked) room.kicked = new Map();
+      room.kicked.set(msg.uid, Date.now() + 10 * 60 * 1000);
+      if (m.ws) {
+        m.ws.ctx.room = null;
+        send(m.ws, { t: 'kicked', reason: 'Jam: o anfitrião tirou você da Jam' });
+      }
+      return room.changed();
+    }
 
     case 'role': // anfitrião dá ou tira co-anfitrião
       if (ctx.uid !== room.hostUid || !room.members.has(msg.uid)) return denied(ws, 'Só o anfitrião muda os papéis');

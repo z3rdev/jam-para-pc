@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.5.4
+// VERSION: 1.5.6
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.5.4';
+  const JAM_VERSION = '1.5.6';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -332,7 +332,7 @@
         return;
       case 'error':
         notify('Jam: ' + msg.error, true);
-        if (msg.code === 'notfound' || msg.code === 'off' || msg.error === 'Sala não encontrada') {
+        if (msg.code === 'notfound' || msg.code === 'off' || msg.code === 'kicked' || msg.error === 'Sala não encontrada') {
           S.wantRoom = '';
           cfg.lastRoom = '';
           render();
@@ -1034,9 +1034,12 @@
   #jam-panel input.sw:before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
   #jam-panel input.sw:checked{background:var(--jam-green)}
   #jam-panel input.sw:checked:before{left:21px}
-  #jam-panel .person{padding:2px 0 6px;border-bottom:1px solid #1f1f1f}
-  #jam-panel .roles{display:flex;gap:8px;flex-wrap:wrap;padding:0 0 6px 52px}
-  #jam-panel .roles .on{box-shadow:inset 0 0 0 1px var(--jam-green);color:var(--jam-green)}
+  #jam-panel .pacts{display:flex;gap:2px;flex:none}
+  #jam-panel .pacts .on{color:#509bf5}
+  #jam-panel .pacts .danger:hover{color:#f3727f}
+  #jam-panel .pacts .confirm{background:#f3727f;color:#000}
+  #jam-panel .pacts .confirm:not(.danger){background:var(--jam-green)}
+  #jam-panel .pacts .confirm:hover{color:#000;filter:brightness(1.1)}
   #jam-panel .tag.co{background:#509bf5}
   #jam-panel .update.away{background:rgba(245,197,24,.1);border-color:rgba(245,197,24,.4)}
   #jam-panel .update{display:flex;align-items:center;gap:10px;justify-content:space-between;background:rgba(30,215,96,.12);border:1px solid rgba(30,215,96,.35);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
@@ -1054,6 +1057,9 @@
     down: svg('M8 12.5l-5-6h10z'),
     close: svg('M3.5 2.1 8 6.6l4.5-4.5 1.4 1.4L9.4 8l4.5 4.5-1.4 1.4L8 9.4l-4.5 4.5-1.4-1.4L6.6 8 2.1 3.5z'),
     leave: svg('M2 2h7v2H4v8h5v2H2zM10.5 4.5 14 8l-3.5 3.5V9H6V7h4.5z'),
+    shield: svg('M8 1 2.5 3.2v4.3c0 3.3 2.3 6.1 5.5 7.5 3.2-1.4 5.5-4.2 5.5-7.5V3.2zm0 1.6 4 1.6v3.3c0 2.5-1.6 4.7-4 5.9-2.4-1.2-4-3.4-4-5.9V4.2z'),
+    crown: svg('M1.5 4.5 5 7.5 8 2.5l3 5 3.5-3-1.3 8.5H2.8zM3 14h10v1.5H3z'),
+    kick: svg('M6 2a3 3 0 1 1 0 6 3 3 0 0 1 0-6zM1 14c0-2.8 2.2-5 5-5s5 2.2 5 5v.5H1zM10.5 5.5h5V7h-5z'),
     link: svg('M6.5 9.5l3-3M5 7.5 3.5 9a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5 12.5 7A2.5 2.5 0 0 0 9 3.5L7.5 5').replace('<path', '<path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"'),
   };
   // Link de convite: mesmo endereço do servidor, em https, na página /j/CODIGO.
@@ -1462,17 +1468,26 @@
           .map((m) => {
             const st = syncText(m.drift);
             const co = (r.cohosts || []).includes(m.uid);
+            // Ações do anfitrião: ícones na própria linha (o nome explica no tooltip). Passar e remover pedem 2º clique.
+            const pb = (a, icon, title, cls = '') => `<button class="icon-btn ${cls}" data-a="${a}" title="${title}" aria-label="${title}">${icon}</button>`;
             const roleBtns =
               isHost() && m.uid !== cfg.uid
-                ? `<div class="roles"><button class="b g s ${co ? 'on' : ''}" data-a="cohost" title="Co-anfitrião controla a música e a fila como o anfitrião">${
-                    co ? 'Tirar co-anfitrião' : 'Tornar co-anfitrião'
-                  }</button><button class="b g s" data-a="host">${S.confirmHost === m.uid ? 'Confirmar: passar' : 'Passar anfitrião'}</button></div>`
+                ? `<div class="pacts">${pb('cohost', IC.shield, co ? 'Tirar co-anfitrião' : 'Tornar co-anfitrião (controla a música e a fila)', co ? 'on' : '')}${pb(
+                    'host',
+                    IC.crown,
+                    S.confirmHost === m.uid ? 'Clique de novo para passar o anfitrião' : 'Passar anfitrião',
+                    S.confirmHost === m.uid ? 'confirm' : ''
+                  )}${
+                    r.saved && r.saved.ownerUid === m.uid
+                      ? ''
+                      : pb('kick', IC.kick, S.confirmKick === m.uid ? 'Clique de novo para remover' : 'Remover da Jam (só volta depois de 10 min)', S.confirmKick === m.uid ? 'confirm danger' : 'danger')
+                  }</div>`
                 : '';
             return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name)}<div class="t"><div class="n">${esc(m.name)}${
               m.uid === cfg.uid ? ' <span class="muted">(você)</span>' : ''
             }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}</div><div class="muted">${
               !m.online ? 'offline' : m.device ? `<span class="dot" style="background:#777"></span>ouvindo em ${esc(m.device)} (fora da sincronia)` : `<span class="dot" style="background:${st.color}"></span>${st.txt}`
-            }</div></div></div>${roleBtns}</div>`;
+            }</div></div>${roleBtns}</div></div>`;
           })
           .join('') +
         `<p class="muted small" style="margin-top:12px">O número mostra quanto cada PC está adiantado (+) ou atrasado (−). Verde = até 80 ms.</p>`;
@@ -1697,10 +1712,25 @@
         const uid = el.closest('[data-uid]').dataset.uid;
         return send({ t: 'role', uid, cohost: !(S.room.cohosts || []).includes(uid) });
       }
+      case 'kick': {
+        const uid = el.closest('[data-uid]').dataset.uid;
+        if (S.confirmKick !== uid) {
+          S.confirmKick = uid;
+          notify('Jam: clique de novo no ícone vermelho para remover');
+          render();
+          setTimeout(() => {
+            if (S.confirmKick === uid) (S.confirmKick = null), render();
+          }, 4000);
+          return;
+        }
+        S.confirmKick = null;
+        return send({ t: 'kick', uid });
+      }
       case 'host': {
         const uid = el.closest('[data-uid]').dataset.uid;
         if (S.confirmHost !== uid) {
           S.confirmHost = uid;
+          notify('Jam: clique de novo na coroa para passar o anfitrião');
           render();
           setTimeout(() => {
             if (S.confirmHost === uid) (S.confirmHost = null), render();
