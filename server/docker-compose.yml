@@ -1,0 +1,21 @@
+# Na VPS: Postgres no container "postgres" (rede pgnet) e o Nginx Proxy Manager na rede infra_default.
+# Nenhuma porta é publicada: o NPM encaminha jam.seudominio.com -> jam-server:8787.
+services:
+  jam-server:
+    build: .
+    image: jam-server:latest
+    container_name: jam-server
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      HOST: 0.0.0.0
+      PORT: "8787"
+    networks: [pgnet, infra_default]
+
+networks:
+  pgnet:
+    external: true
+  infra_default:
+    external: true

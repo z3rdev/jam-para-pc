@@ -1,0 +1,1795 @@
+// @ts-nocheck
+// NAME: Jam para PC
+// AUTHOR: Jota
+// DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
+// VERSION: 1.5.4
+
+(function JamForDesktop() {
+  // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
+  const JAM_VERSION = '1.5.4';
+  // Espera o Spicetify carregar.
+  if (
+    !window.Spicetify ||
+    !Spicetify.Player ||
+    !Spicetify.Player.addEventListener ||
+    !Spicetify.Topbar ||
+    !Spicetify.ContextMenu ||
+    !Spicetify.LocalStorage ||
+    !Spicetify.URI
+  ) {
+    setTimeout(JamForDesktop, 300);
+    return;
+  }
+
+  // O Spicetify troca o objeto Spicetify.Player depois que as extensões carregam: guardar a
+  // referência deixava a extensão presa a um player vazio (sem música atual nem eventos).
+  // P sempre lê o player atual, e os eventos são religados quando o objeto muda.
+  const playerListeners = [];
+  let boundPlayer = null;
+  function bindPlayerEvents() {
+    const cur = Spicetify.Player;
+    if (!cur || !cur.addEventListener || cur === boundPlayer) return;
+    if (boundPlayer) {
+      for (const [ev, fn] of playerListeners) {
+        try {
+          boundPlayer.removeEventListener(ev, fn);
+        } catch {}
+      }
+    }
+    for (const [ev, fn] of playerListeners) cur.addEventListener(ev, fn);
+    boundPlayer = cur;
+  }
+  const P = new Proxy(
+    {},
+    {
+      get(_, k) {
+        if (k === 'addEventListener') {
+          return (ev, fn) => {
+            playerListeners.push([ev, fn]);
+            if (boundPlayer) boundPlayer.addEventListener(ev, fn);
+            else bindPlayerEvents();
+          };
+        }
+        const pl = Spicetify.Player;
+        const v = pl[k];
+        return typeof v === 'function' ? v.bind(pl) : v;
+      },
+    }
+  );
+  setInterval(bindPlayerEvents, 1000);
+
+  const LS = Spicetify.LocalStorage;
+  const KEY = (k) => `jam-pc:${k}`;
+
+  // ---------------- configurações locais ----------------
+  const cfg = {
+    get server() {
+      return LS.get(KEY('server')) || 'wss://jam.seudominio.com';
+    },
+    set server(v) {
+      LS.set(KEY('server'), v);
+    },
+    get name() {
+      return LS.get(KEY('name')) || '';
+    },
+    set name(v) {
+      LS.set(KEY('name'), v);
+    },
+    // Ajuste fino manual em ms (ex.: fone bluetooth atrasado → valor positivo adianta).
+    get offset() {
+      return Number(LS.get(KEY('offset')) || 0);
+    },
+    set offset(v) {
+      LS.set(KEY('offset'), String(v));
+    },
+    get lastRoom() {
+      return LS.get(KEY('room')) || '';
+    },
+    set lastRoom(v) {
+      LS.set(KEY('room'), v || '');
+    },
+    // Jams salvas que esta pessoa já entrou (as que ela é dona vêm do servidor pelo uid).
+    get savedJams() {
+      try {
+        const v = JSON.parse(LS.get(KEY('saved')) || '[]');
+        return Array.isArray(v) ? v : [];
+      } catch {
+        return [];
+      }
+    },
+    set savedJams(v) {
+      LS.set(KEY('saved'), JSON.stringify(v.slice(0, 30)));
+    },
+    get uid() {
+      let u = LS.get(KEY('uid'));
+      if (!u) {
+        u = (crypto.randomUUID && crypto.randomUUID()) || String(Math.random()).slice(2) + Date.now();
+        LS.set(KEY('uid'), u);
+      }
+      return u;
+    },
+  };
+
+  // ---------------- estado ----------------
+  const S = {
+    ws: null,
+    connected: false,
+    room: null, // snapshot da sala vinda do servidor
+    receivedAt: 0,
+    reconnectDelay: 1000,
+    wantRoom: cfg.lastRoom, // sala para (re)entrar ao conectar
+    clockSamples: [], // {rtt, offset}
+    clockOffset: 0, // serverTime ≈ Date.now() + clockOffset
+    rtt: 0,
+    guardUntil: 0, // até quando ignorar eventos do player causados por nós
+    loadingUri: null,
+    loadingSince: 0,
+    lastSeekAt: 0,
+    seekLatency: 80, // ms aprendidos: quanto o seek "chega atrasado"
+    startTimer: null,
+    drift: null,
+    lastTick: { t: 0, p: 0 },
+    lastSongUri: null,
+    remote: null, // nome do aparelho quando a conta está tocando em outro lugar (celular, TV…)
+    chat: [], // mensagens da Jam atual
+    unread: 0,
+    lobby: null, // Jams salvas (do servidor)
+    saving: false, // mostrando o campo "nome da Jam"
+    confirmOff: false,
+  };
+
+  function requestLobby() {
+    send({ t: 'lobby', uid: cfg.uid, codes: cfg.savedJams.map((j) => j.code) });
+  }
+  function rememberJam(code, name) {
+    const list = cfg.savedJams.filter((j) => j.code !== code);
+    list.unshift({ code, name });
+    cfg.savedJams = list;
+  }
+
+  const serverNow = () => Date.now() + S.clockOffset;
+  const isHost = () => S.room && S.room.hostUid === cfg.uid;
+  // Permissões: anfitrião e co-anfitriões podem tudo; convidados dependem do que o anfitrião ligou.
+  const isCohost = () => !!S.room && (isHost() || (S.room.cohosts || []).includes(cfg.uid));
+  const perms = () => {
+    const st = (S.room && S.room.settings) || {};
+    return st.perms || { control: !!st.guestsControl, add: true, reorder: !!st.guestsControl, remove: true, chat: true };
+  };
+  const can = (p) => !!S.room && (isCohost() || !!perms()[p]);
+  const canControl = () => can('control');
+  const inJam = () => !!S.room;
+
+  function notify(text, isError) {
+    try {
+      Spicetify.showNotification(text, !!isError);
+    } catch {
+      console.log('[Jam]', text);
+    }
+  }
+
+  // ---------------- conexão ----------------
+  function connect() {
+    try {
+      if (S.ws) S.ws.close();
+    } catch {}
+    let ws;
+    try {
+      ws = new WebSocket(cfg.server);
+    } catch (e) {
+      notify('Jam: endereço do servidor inválido', true);
+      return;
+    }
+    S.ws = ws;
+    ws.onopen = () => {
+      S.connected = true;
+      S.reconnectDelay = 1000;
+      S.clockSamples = [];
+      burstClockSync();
+      if (S.wantRoom) send({ t: 'join', code: S.wantRoom, uid: cfg.uid, name: myName(), device: S.remote || null });
+      requestLobby();
+      render();
+    };
+    ws.onclose = () => {
+      if (S.ws !== ws) return;
+      S.connected = false;
+      render();
+      setTimeout(connect, S.reconnectDelay);
+      S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
+    };
+    ws.onerror = () => {};
+    ws.onmessage = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      onMessage(msg);
+    };
+  }
+
+  function send(msg) {
+    if (S.ws && S.ws.readyState === 1) {
+      S.ws.send(JSON.stringify(msg));
+      return true;
+    }
+    return false;
+  }
+
+  function myName() {
+    return cfg.name || S.displayName || 'Convidado';
+  }
+
+  // ---------------- relógio (estilo NTP) ----------------
+  // Mede várias vezes e usa a amostra com menor RTT: é a que tem menos incerteza.
+  function burstClockSync() {
+    let n = 0;
+    const iv = setInterval(() => {
+      send({ t: 'ping', c: Date.now() });
+      if (++n >= 10) clearInterval(iv);
+    }, 150);
+  }
+  setInterval(() => S.connected && send({ t: 'ping', c: Date.now() }), 5000);
+
+  function onPong(msg) {
+    const t1 = Date.now();
+    const rtt = t1 - msg.c;
+    if (rtt < 0 || rtt > 5000) return;
+    const offset = msg.s - (msg.c + rtt / 2);
+    S.clockSamples.push({ rtt, offset, at: t1 });
+    if (S.clockSamples.length > 20) S.clockSamples.shift();
+    const best = S.clockSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+    S.clockOffset = best.offset;
+    S.rtt = best.rtt;
+  }
+
+  // ---------------- mensagens do servidor ----------------
+  function onMessage(msg) {
+    switch (msg.t) {
+      case 'pong':
+        return onPong(msg);
+      case 'hello':
+        // O servidor conta qual é a versão mais nova da extensão.
+        if (msg.ext && newerVersion(msg.ext, JAM_VERSION) && S.latest !== msg.ext) {
+          S.latest = msg.ext;
+          notify(`Jam: versão nova disponível (v${msg.ext}). Abra o instalador e clique em Atualizar.`);
+          render();
+        }
+        return;
+      case 'joined':
+        if (!S.room || S.room.code !== msg.code) {
+          S.chat = [];
+          S.unread = 0;
+          S.saving = false;
+        }
+        S.wantRoom = msg.code;
+        cfg.lastRoom = msg.code;
+        return;
+      case 'chat:history':
+        S.chat = Array.isArray(msg.messages) ? msg.messages : [];
+        if (tab === 'chat') render();
+        return;
+      case 'chat': {
+        const m = msg.msg;
+        if (!m) return;
+        S.chat.push(m);
+        if (S.chat.length > 200) S.chat.shift();
+        const box = panel.querySelector('.chat');
+        if (box && box.scrollHeight - box.scrollTop - box.clientHeight > 40 && m.uid !== cfg.uid) S.chatNew = true;
+        const looking = panel.classList.contains('open') && tab === 'chat';
+        if (m.uid !== cfg.uid && !looking) {
+          S.unread++;
+          notify(`${m.name || 'Alguém'}: ${m.text.length > 80 ? m.text.slice(0, 80) + '…' : m.text}`);
+        }
+        render();
+        return;
+      }
+      case 'lobby': {
+        const missing = new Set(msg.missing || []);
+        if (missing.size) cfg.savedJams = cfg.savedJams.filter((j) => !missing.has(j.code));
+        S.lobby = msg.rooms || [];
+        if (!inJam()) render();
+        return;
+      }
+      case 'state': {
+        const prevUri = S.room && S.room.playback.item && S.room.playback.item.uri;
+        const wasPlaying = S.room && S.room.playback.playing;
+        S.room = msg.state;
+        if (S.room.saved) rememberJam(S.room.code, S.room.saved.name);
+        const pb = S.room.playback;
+        const by = pb.by;
+        if (wasPlaying != null && pb.item && pb.playing !== wasPlaying && by && by.uid !== cfg.uid) {
+          notify(`Jam: ${by.name || 'alguém'} ${pb.playing ? 'voltou a tocar' : 'pausou para todos'}`);
+        }
+        S.receivedAt = Date.now();
+        const uri = S.room.playback.item && S.room.playback.item.uri;
+        if (uri !== prevUri && S.loadingUri !== uri) S.loadingUri = null;
+        applySync(true);
+        scheduleLocalEnd();
+        render();
+        return;
+      }
+      case 'members':
+        if (S.room) {
+          S.room.members = msg.members;
+          renderMembers();
+        }
+        return;
+      case 'left':
+        S.room = null;
+        S.wantRoom = '';
+        cfg.lastRoom = '';
+        requestLobby();
+        render();
+        return;
+      case 'kicked':
+        S.room = null;
+        S.wantRoom = '';
+        cfg.lastRoom = '';
+        notify(msg.reason || 'Você saiu da Jam');
+        requestLobby();
+        render();
+        return;
+      case 'error':
+        notify('Jam: ' + msg.error, true);
+        if (msg.code === 'notfound' || msg.code === 'off' || msg.error === 'Sala não encontrada') {
+          S.wantRoom = '';
+          cfg.lastRoom = '';
+          render();
+        }
+        return;
+      case 'ack':
+        if (msg.op === 'queue:add') notify(msg.added ? `Jam: ${msg.added} música(s) adicionada(s)` : 'Jam: nada adicionado');
+        return;
+    }
+  }
+
+  // ---------------- leitura do player local ----------------
+  function currentItem() {
+    const d = P.data || {};
+    return d.item || d.track || null;
+  }
+  function currentUri() {
+    const it = currentItem();
+    return it && it.uri;
+  }
+  function spotifyImage(url) {
+    if (!url) return '';
+    if (url.startsWith('spotify:image:')) return 'https://i.scdn.co/image/' + url.slice('spotify:image:'.length);
+    return url.startsWith('https://') ? url : '';
+  }
+  function itemFromPlayer() {
+    const it = currentItem();
+    if (!it) return null;
+    const md = it.metadata || {};
+    const artists = (it.artists && it.artists.map((a) => a.name).join(', ')) || md.artist_name || '';
+    return {
+      uri: it.uri,
+      name: it.name || md.title || '',
+      artists,
+      image: spotifyImage(md.image_url || md.image_large_url || (it.images && it.images[0] && it.images[0].url)),
+      durationMs: (it.duration && it.duration.milliseconds) || Number(md.duration) || P.getDuration() || 0,
+    };
+  }
+
+  function guard(ms = 1500) {
+    S.guardUntil = Date.now() + ms;
+  }
+
+  // O que a própria Jam mandou o player fazer por último. Play/pause que não bate com isso foi a pessoa.
+  function intend(what) {
+    S.intent = what;
+    S.intentAt = Date.now();
+  }
+  const ourIntent = (playing, ms = 2500) => S.intent && Date.now() - S.intentAt < ms && (S.intent === 'play') === playing;
+  const playerReady = () => !!(Spicetify.Player && Spicetify.Player.origin);
+  function localPlay() {
+    if (!playerReady()) return;
+    intend('play');
+    P.play();
+  }
+  function localPause() {
+    if (!playerReady()) return;
+    intend('pause');
+    P.pause();
+  }
+  function localSeek(ms) {
+    guard();
+    S.lastSeekAt = Date.now();
+    S.pendingSeekCheck = { target: ms, at: Date.now() };
+    P.seek(Math.max(0, Math.round(ms)));
+  }
+  function localLoad(uri) {
+    if (!playerReady()) return; // Spotify ainda abrindo: tenta no próximo ciclo
+    intend('play');
+    guard(4000);
+    S.loadingUri = uri;
+    S.loadingSince = Date.now();
+    try {
+      P.playUri(uri);
+    } catch (e) {
+      console.error('[Jam] playUri falhou', e);
+    }
+  }
+
+  // ---------------- o coração: sincronia ----------------
+  // Posição esperada agora = posição no instante `at` + tempo decorrido no relógio do servidor.
+  function expectedPosition() {
+    const p = S.room.playback;
+    const dur = (p.item && p.item.durationMs) || Infinity;
+    if (!p.playing) return Math.min(p.positionMs, dur);
+    return Math.min(dur, p.positionMs + (serverNow() - p.at) + cfg.offset);
+  }
+  // Últimos instantes da faixa da sala: não corrige nada, só deixa acabar (e carrega a próxima).
+  // Recomendação no fim da fila: um PC só (o anfitrião, ou o primeiro online se ele não estiver)
+  // deixa o Spotify emendar a recomendação e avisa a sala; os outros param e esperam.
+  const autoplayOn = () => !!S.room && (S.room.settings || {}).autoplay !== false;
+  function autoplayLeader() {
+    const ms = (S.room && S.room.members) || [];
+    const ok = (m) => m.online && !m.device;
+    const l = ms.find((m) => m.uid === S.room.hostUid && ok(m)) || ms.find(ok);
+    return !!l && l.uid === cfg.uid;
+  }
+  const letAutoplay = () => autoplayOn() && !S.room.queue.length && autoplayLeader();
+  function roomEnded() {
+    const p = S.room && S.room.playback;
+    const dur = p && p.item && p.item.durationMs;
+    if (!dur) return false;
+    if (p.playing) return expectedPosition() >= dur - 3000;
+    return p.positionMs >= dur - 1500 && serverNow() - p.at < 20000;
+  }
+  function sendAutoplay() {
+    const uri = currentUri();
+    if (!uri || !/^spotify:(track|episode):/.test(uri) || S.autoplaySent === uri) return false;
+    const it = itemFromPlayer();
+    if (!it) return false;
+    S.autoplaySent = uri;
+    send({ t: 'autoplay', item: it, playing: P.isPlaying(), pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+    return true;
+  }
+
+  function nearRoomEnd(ms = 2000) {
+    const p = S.room && S.room.playback;
+    const dur = p && p.item && p.item.durationMs;
+    return !!(p && p.playing && dur && expectedPosition() >= dur - ms);
+  }
+
+  // Uns 250 ms antes da faixa acabar, a Jam mesma carrega a próxima da fila. Assim o Spotify não escolhe
+  // outra música sozinho e ninguém precisa pausar/esperar: o servidor começa a próxima no instante do fim.
+  function scheduleLocalEnd() {
+    clearTimeout(S.endTimer);
+    S.endTimer = null;
+    const p = S.room && S.room.playback;
+    if (!p || !p.playing || !p.item || !p.item.durationMs || S.remote) return;
+    const next = S.room.queue[0];
+    if (!next) return;
+    const endServer = p.at + (p.item.durationMs - p.positionMs) - cfg.offset;
+    const fireIn = endServer - serverNow() - 250;
+    if (fireIn < -1500 || fireIn > 3600e3) return;
+    const id = p.item.id;
+    S.endTimer = setTimeout(() => {
+      if (!inJam() || S.remote) return;
+      const r = S.room.playback;
+      const q = S.room.queue[0];
+      if (r.playing && r.item && r.item.id === id && q && q.uri === next.uri && currentUri() === r.item.uri) {
+        S.preloaded = next.uri;
+        localLoad(next.uri);
+      }
+    }, Math.max(0, fireIn));
+  }
+
+  const DRIFT_TOLERANCE = 120; // ms: abaixo disso não mexe (seek tem custo audível)
+  const SEEK_COOLDOWN = 2000;
+  const FINE_TOLERANCE = 35; // ms: erro pequeno e estável que vale um ajuste fino
+
+  // Spotify Connect: com a mesma conta tocando no celular/TV, o player deste PC passa a controlar
+  // aquele aparelho. Nesse caso a Jam não pode mexer em nada, senão briga com quem está no celular.
+  function remoteDevice() {
+    try {
+      const a = Spicetify.Platform.ConnectAPI.state.activeDevice;
+      if (a && a.isLocal === false) return a.name || 'outro aparelho';
+    } catch {}
+    return null;
+  }
+  function checkDevice() {
+    const r = remoteDevice();
+    if (r === S.remote) return;
+    const was = S.remote;
+    S.remote = r;
+    S.wasPlaying = false;
+    S.drift = null;
+    if (inJam()) {
+      send({ t: 'away', device: r });
+      if (r) notify(`Jam pausada neste PC: você está ouvindo em ${r}. Toque de novo pelo PC para voltar a sincronizar.`);
+      else if (was) {
+        notify('Jam: de volta neste PC, sincronizando');
+        applySync(true);
+      }
+    }
+    render();
+  }
+
+  function applySync(fromState) {
+    if (!inJam() || S.remote) return;
+    const p = S.room.playback;
+    clearTimeout(S.startTimer);
+
+    if (!p.item) {
+      S.wasPlaying = false;
+      if (P.isPlaying() && fromState) localPause();
+      S.drift = null;
+      return;
+    }
+
+    const localUri = currentUri();
+    const expected = expectedPosition();
+    const dur = p.item.durationMs || P.getDuration() || 0;
+
+    // Música errada carregada.
+    if (localUri !== p.item.uri) {
+      S.wasPlaying = false;
+      const nextQ = S.room.queue[0];
+      // A Jam já carregou a próxima (fim da faixa pelo relógio do próprio player): espera o servidor trocar.
+      if (p.playing && nextQ && localUri === nextQ.uri && S.preloaded === nextQ.uri && Date.now() - S.loadingSince < 10000) return;
+      // Fila acabou e o Spotify deste PC emendou uma recomendação: ela vira a música da Jam.
+      if (letAutoplay() && roomEnded() && localUri && !S.loadingUri) {
+        sendAutoplay();
+        return;
+      }
+      // Fila acabou e a sala parou no fim: só fica parado, não recarrega a última música.
+      if (!p.playing && dur && p.positionMs >= dur - 1500) {
+        if (P.isPlaying()) localPause();
+        return;
+      }
+      // Fim da faixa: o Spotify local pode ter pulado sozinho alguns ms antes do servidor. Só pausa e espera.
+      if (p.playing && dur && expected >= dur - 2000) {
+        const next = S.room.queue[0];
+        if (next && localUri === next.uri) return; // já carregamos a próxima: espera o servidor trocar
+        if (next) {
+          if (S.loadingUri !== next.uri) {
+            S.preloaded = next.uri;
+            localLoad(next.uri);
+          }
+          return;
+        }
+        if (P.isPlaying()) localPause(); // fila vazia: para no fim
+        return;
+      }
+      const loadingStale = Date.now() - S.loadingSince > 6000;
+      if (S.loadingUri !== p.item.uri || loadingStale) localLoad(p.item.uri);
+      return;
+    }
+    S.loadingUri = null;
+
+    // Pausado na sala: todo mundo parado exatamente no mesmo ponto (ajustar parado não se ouve),
+    // assim o próximo play começa junto, sem pulo.
+    if (!p.playing) {
+      S.wasPlaying = false;
+      if (P.isPlaying()) localPause();
+      // Parada no fim (fila acabou): fica 1 s antes do fim, senão o Spotify pula para outra música.
+      const stopAt = dur ? Math.min(p.positionMs, dur - 1000) : p.positionMs;
+      if (!P.isPlaying() && Math.abs(P.getProgress() - stopAt) > 60) {
+        guard();
+        P.seek(Math.max(0, Math.round(stopAt)));
+      }
+      S.drift = null;
+      return;
+    }
+
+    // Início agendado no futuro: fica parado no ponto certo e dispara exatamente na hora.
+    if (expected < 0) {
+      S.wasPlaying = false;
+      if (P.isPlaying()) localPause();
+      if (Math.abs(P.getProgress() - p.positionMs) > 300) localSeek(p.positionMs);
+      S.startTimer = setTimeout(() => {
+        localSeek(Math.max(0, expectedPosition()) + S.seekLatency);
+        localPlay();
+      }, Math.max(0, -expected - 40));
+      return;
+    }
+
+    // A duração da sala pode ser um pouco maior que a do áudio. Pelo relógio do próprio player,
+    // ~300 ms antes de acabar a Jam carrega a próxima, antes do Spotify tocar outra coisa sozinho.
+    const nextQ = S.room.queue[0];
+    const ldur = P.getDuration();
+    if (p.playing && nextQ && P.isPlaying() && ldur > 0 && S.preloadFor !== p.item.id) {
+      const left = ldur - P.getProgress();
+      if (left < 1500) {
+        S.preloadFor = p.item.id;
+        const itemId = p.item.id;
+        setTimeout(() => {
+          const r = S.room && S.room.playback;
+          const q = S.room && S.room.queue[0];
+          if (inJam() && !S.remote && r && r.item && r.item.id === itemId && q && currentUri() === r.item.uri) {
+            S.preloaded = q.uri;
+            localLoad(q.uri);
+          }
+        }, Math.max(0, left - 300));
+      }
+    } else if (p.playing && !nextQ && !letAutoplay() && P.isPlaying() && ldur > 0 && S.preloadFor !== p.item.id) {
+      // Fila vazia: pausa um instante antes do fim, senão o Spotify emenda uma recomendação.
+      const left = ldur - P.getProgress();
+      if (left < 1500) {
+        S.preloadFor = p.item.id;
+        const itemId = p.item.id;
+        setTimeout(() => {
+          const r = S.room && S.room.playback;
+          if (inJam() && !S.remote && r && r.item && r.item.id === itemId && !S.room.queue.length && !letAutoplay() && currentUri() === r.item.uri && P.isPlaying()) localPause();
+        }, Math.max(0, left - 200));
+      }
+    }
+
+    // Fim da faixa: o Spotify pode parar ou voltar ao 0:00 sozinho. Não corrige (corrigir = pular para o
+    // fim de novo, em loop). A troca vem do servidor, e a próxima já é carregada por scheduleLocalEnd.
+    if (nearRoomEnd(1500)) {
+      S.drift = null;
+      return;
+    }
+
+    if (!P.isPlaying()) {
+      // Parou sem a Jam mandar (e não é o fim da faixa): foi a pessoa. Pausa para todos.
+      const nearEnd = dur && expected >= dur - 2000;
+      if (S.wasPlaying && !ourIntent(false, 4000) && !nearEnd && Date.now() - S.loadingSince > 4000) {
+        S.wasPlaying = false;
+        send({ t: 'cmd', op: 'pause', pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+        return;
+      }
+      if (ourIntent(true, 1500)) return; // acabou de mandar tocar: dá tempo do player reagir
+      localSeek(expected + S.seekLatency);
+      localPlay();
+      return;
+    }
+    S.wasPlaying = true;
+
+    const drift = P.getProgress() - expected;
+    S.drift = drift;
+
+    // Mede o resultado do último seek para aprender a latência do seek deste PC.
+    if (S.pendingSeekCheck && Date.now() - S.pendingSeekCheck.at > 1200) {
+      const err = -drift; // positivo = ficamos atrás
+      S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
+      S.pendingSeekCheck = null;
+    }
+
+    if (Math.abs(drift) > DRIFT_TOLERANCE && Date.now() - S.lastSeekAt > SEEK_COOLDOWN) {
+      localSeek(expected + S.seekLatency);
+      S.smallDriftTicks = 0;
+    } else if (Math.abs(drift) > FINE_TOLERANCE) {
+      // Erro pequeno mas constante: corrige uma vez, com calma, já usando a latência aprendida.
+      S.smallDriftTicks = (S.smallDriftTicks || 0) + 1;
+      if (S.smallDriftTicks >= 8 && Date.now() - S.lastSeekAt > 15000) {
+        localSeek(expected + S.seekLatency);
+        S.smallDriftTicks = 0;
+      }
+    } else S.smallDriftTicks = 0;
+  }
+
+  // Loop de correção.
+  setInterval(() => {
+    checkDevice();
+    if (!inJam() || S.remote) return;
+    detectUserSeek();
+    applySync(false);
+    if (S.drift != null) send({ t: 'report', drift: S.drift });
+    renderSyncBadge();
+  }, 500);
+
+  // ---------------- ações locais viram comandos da sala ----------------
+  function detectUserSeek() {
+    const t = Date.now();
+    const p = P.getProgress();
+    const last = S.lastTick;
+    S.lastTick = { t, p };
+    if (!last.t || t < S.guardUntil || !S.room.playback.playing || !P.isPlaying() || nearRoomEnd(3000)) return;
+    if (currentUri() !== (S.room.playback.item && S.room.playback.item.uri)) return;
+    const jump = p - last.p - (t - last.t);
+    if (Math.abs(jump) > 2000) {
+      if (canControl()) send({ t: 'cmd', op: 'seek', ms: p });
+    }
+  }
+
+  P.addEventListener('onplaypause', () => {
+    if (!inJam() || S.remote) return;
+    const roomPlaying = S.room.playback.playing;
+    const localPlaying = P.isPlaying();
+    if (!localPlaying) S.wasPlaying = false;
+    if (localPlaying === roomPlaying) return;
+    // Recomendação do Spotify começando no fim da fila: quem decide é o sendAutoplay.
+    if (localPlaying && letAutoplay() && roomEnded() && currentUri() !== (S.room.playback.item || {}).uri) return;
+    if (ourIntent(localPlaying)) return; // fomos nós (sincronia), não a pessoa
+    if (!localPlaying && nearRoomEnd(2500)) return; // a música acabou, ninguém pausou
+    // Pausar sempre vale para todos; voltar a tocar depende da permissão.
+    // Manda a posição e o instante exatos: o PC de quem apertou já está certo e não leva correção.
+    if (!localPlaying || canControl())
+      send({ t: 'cmd', op: localPlaying ? 'play' : 'pause', pos: Math.round(P.getProgress()), at: Math.round(serverNow()) });
+    else {
+      notify('Jam: só o anfitrião controla a reprodução');
+      applySync(true);
+    }
+  });
+
+  P.addEventListener('songchange', () => {
+    if (!inJam() || S.remote) return;
+    const uri = currentUri();
+    const p = S.room.playback;
+    const roomUri = p.item && p.item.uri;
+    if (uri && uri === roomUri) {
+      // Faixa da sala carregou: completa metadados/duração para todo mundo.
+      const it = itemFromPlayer();
+      if (it && !p.item.durationMs && it.durationMs) send({ t: 'duration', uri, ms: it.durationMs });
+      if (it && (!p.item.image || p.item.name === uri)) send({ t: 'meta', uri, meta: it });
+      setTimeout(() => applySync(true), 50);
+      return;
+    }
+    // Fila acabou e o Spotify emendou uma recomendação: neste PC (o "líder") ela vira a música da Jam.
+    if (letAutoplay() && roomEnded() && !S.loadingUri && sendAutoplay()) return;
+    if (Date.now() < S.guardUntil) return;
+    // A fila acabou há pouco e o Spotify tocou uma recomendação sozinho: não é escolha de ninguém.
+    if (!p.playing && p.item && p.item.durationMs && p.positionMs >= p.item.durationMs - 1500 && serverNow() - p.at < 8000) return;
+    // Troca automática no fim da faixa: deixa o servidor decidir a próxima.
+    const dur = (p.item && p.item.durationMs) || 0;
+    if (p.playing && dur && expectedPosition() >= dur - 3000) return;
+    // Usuário escolheu outra música: vira "tocar agora" na Jam.
+    if (canControl() && uri && /^spotify:(track|episode):/.test(uri)) {
+      const it = itemFromPlayer();
+      send({ t: 'queue:add', item: it, playNext: true });
+      send({ t: 'cmd', op: 'next' });
+    } else {
+      notify('Jam: só o anfitrião troca a música');
+      applySync(true);
+    }
+  });
+
+  // ---------------- metadados ----------------
+  function idFromUri(uri) {
+    return uri.split(':').pop();
+  }
+
+  // A API web (api.spotify.com) pelo cliente passou a responder 429; a GraphQL interna do app funciona.
+  const gql = (def, vars) => Spicetify.GraphQL.Request(Spicetify.GraphQL.Definitions[def], vars);
+  const pickCover = (sources) => {
+    const list = sources || [];
+    const s = list.find((x) => x.width === 300) || list[0];
+    return spotifyImage(s && s.url);
+  };
+  const gqlArtists = (a) => ((a && a.items) || []).map((x) => x.profile && x.profile.name).filter(Boolean);
+
+  async function fetchTrackMeta(uri) {
+    if (uri.startsWith('spotify:track:')) {
+      try {
+        const r = await gql('getTrack', { uri });
+        const u = r && r.data && r.data.trackUnion;
+        if (u && u.name) {
+          return {
+            uri,
+            name: u.name,
+            artists: [...gqlArtists(u.firstArtist), ...gqlArtists(u.otherArtists)].join(', '),
+            image: pickCover(u.albumOfTrack && u.albumOfTrack.coverArt && u.albumOfTrack.coverArt.sources),
+            durationMs: (u.duration && u.duration.totalMilliseconds) || 0,
+          };
+        }
+      } catch (e) {
+        console.warn('[Jam] GraphQL getTrack falhou', uri, e);
+      }
+    }
+    // Plano B (episódios ou se a GraphQL mudar): API web com o token do cliente.
+    try {
+      const type = uri.split(':')[1];
+      const res = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/${type}s/${idFromUri(uri)}`);
+      if (res && res.uri) {
+        const images = (res.album && res.album.images) || res.images || [];
+        return {
+          uri: res.uri,
+          name: res.name,
+          artists: (res.artists || []).map((a) => a.name).join(', ') || (res.show && res.show.name) || '',
+          image: (images[images.length > 1 ? 1 : 0] || {}).url || '',
+          durationMs: res.duration_ms || 0,
+        };
+      }
+    } catch (e) {
+      console.warn('[Jam] metadados indisponíveis para', uri, e);
+    }
+    return { uri, name: '', artists: '', image: '', durationMs: 0 };
+  }
+
+  async function urisToItems(uris) {
+    const out = [];
+    const singles = uris.filter((u) => /^spotify:(track|episode):/.test(u));
+    if (singles.length) out.push(...(await Promise.all(singles.slice(0, 100).map(fetchTrackMeta))));
+    for (const uri of uris) {
+      const type = Spicetify.URI.fromString(uri).type;
+      if (type === Spicetify.URI.Type.TRACK || type === Spicetify.URI.Type.EPISODE) {
+        continue; // já buscadas acima, em paralelo
+      } else if (type === Spicetify.URI.Type.PLAYLIST || type === Spicetify.URI.Type.PLAYLIST_V2) {
+        try {
+          const res = await Spicetify.Platform.PlaylistAPI.getContents(uri, { limit: 100 });
+          for (const it of res.items || []) {
+            if (!it.uri || !/^spotify:(track|episode):/.test(it.uri)) continue;
+            const imgs = (it.album && it.album.images) || [];
+            out.push({
+              uri: it.uri,
+              name: it.name,
+              artists: (it.artists || []).map((a) => a.name).join(', '),
+              image: spotifyImage((imgs[0] || {}).url),
+              durationMs: (it.duration && it.duration.milliseconds) || 0,
+            });
+          }
+        } catch (e) {
+          notify('Jam: não consegui ler essa playlist', true);
+        }
+      } else if (type === Spicetify.URI.Type.ALBUM) {
+        try {
+          const r = await gql('getAlbum', { uri, locale: '', offset: 0, limit: 100 });
+          const a = r && r.data && r.data.albumUnion;
+          if (!a) throw new Error('álbum vazio');
+          const img = pickCover(a.coverArt && a.coverArt.sources);
+          for (const row of (a.tracksV2 && a.tracksV2.items) || []) {
+            const tr = row.track;
+            if (!tr || !tr.uri) continue;
+            out.push({
+              uri: tr.uri,
+              name: tr.name,
+              artists: gqlArtists(tr.artists).join(', '),
+              image: img,
+              durationMs: (tr.duration && tr.duration.totalMilliseconds) || 0,
+            });
+          }
+        } catch (e) {
+          console.warn('[Jam] álbum', uri, e);
+          notify('Jam: não consegui ler esse álbum', true);
+        }
+      }
+    }
+    return out;
+  }
+
+  async function addUris(uris, playNext) {
+    if (!inJam()) return notify('Jam: entre ou crie uma Jam primeiro', true);
+    const items = await urisToItems(uris);
+    if (!items.length) return notify('Jam: nada para adicionar', true);
+    send({ t: 'queue:add', items, playNext: !!playNext });
+  }
+
+  // ---------------- menu de contexto ----------------
+  const addable = (uris) =>
+    inJam() &&
+    uris.every((u) => {
+      const t = Spicetify.URI.fromString(u).type;
+      const T = Spicetify.URI.Type;
+      return [T.TRACK, T.EPISODE, T.PLAYLIST, T.PLAYLIST_V2, T.ALBUM].includes(t);
+    });
+  new Spicetify.ContextMenu.Item('Adicionar à Jam', (uris) => addUris(uris, false), addable, 'plus2px').register();
+  new Spicetify.ContextMenu.Item('Tocar a seguir na Jam', (uris) => addUris(uris, true), addable, 'queue').register();
+
+  // "Adicionar à fila" / "Tocar a seguir" do próprio Spotify: dentro da Jam vai para a fila da Jam.
+  // A fila local tem que ficar vazia, senão o Spotify toca ela por conta própria e briga com a sincronia.
+  function hookSpotifyQueue() {
+    const pa = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
+    const q = pa && pa._queue;
+    if (!pa || !q || pa.__jamHook) return !!(pa && pa.__jamHook);
+    pa.__jamHook = true;
+    const uriOf = (x) => (typeof x === 'string' ? x : x && (x.uri || (x.contextTrack && x.contextTrack.uri)));
+    const take = (items, playNext) => {
+      if (!inJam() || S.remote) return false;
+      const uris = (Array.isArray(items) ? items : [items]).map(uriOf).filter(Boolean);
+      if (!uris.length) return false;
+      addUris(uris, playNext);
+      return true;
+    };
+    const wrap = (obj, name, playNext) => {
+      const orig = obj[name];
+      if (typeof orig !== 'function') return;
+      obj[name] = function (items, ...rest) {
+        if (take(items, playNext)) return Promise.resolve();
+        return orig.call(this, items, ...rest);
+      };
+    };
+    wrap(q, 'addToQueue', false); // menu "Adicionar à fila" e Spicetify.addToQueue
+    wrap(q, 'insertIntoQueue', false); // arrastar para a fila
+    wrap(pa, 'playAsNextInQueue', true); // "Tocar a seguir"
+    return true;
+  }
+  // Músicas que entram na fila do Spotify por fora (celular via Connect, outro PC, atalhos que não
+  // passam pelo menu): a cada segundo, o que estiver na fila local vai para a Jam e sai da fila local.
+  const takenQueue = new Set();
+  async function drainSpotifyQueue() {
+    if (!inJam() || S.remote) return;
+    const pa = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
+    const q = pa && pa._queue && pa._queue._queue;
+    const queued = ((q && q.nextTracks) || []).filter((t) => t.provider === 'queue' && t.contextTrack && /^spotify:(track|episode):/.test(t.contextTrack.uri || ''));
+    const fresh = queued.filter((t) => !takenQueue.has(t.contextTrack.uid));
+    if (!fresh.length) return;
+    const items = fresh.map((t) => {
+      const md = t.contextTrack.metadata || {};
+      const artists = Object.keys(md).filter((k) => /^artist_name(:\d+)?$/.test(k)).sort().map((k) => md[k]).join(', ');
+      return { uri: t.contextTrack.uri, name: md.title || '', artists, image: spotifyImage(md.image_url || md.image_large_url), durationMs: Number(md.duration) || 0 };
+    });
+    for (const t of fresh) takenQueue.add(t.contextTrack.uid);
+    send({ t: 'queue:add', items });
+    try {
+      await pa.removeFromQueue(fresh.map((t) => ({ uri: t.contextTrack.uri, uid: t.contextTrack.uid })));
+    } catch (e) {
+      console.warn('[jam] não consegui limpar a fila do Spotify', e);
+    }
+  }
+  setInterval(() => drainSpotifyQueue().catch(() => {}), 1000);
+
+  if (!hookSpotifyQueue()) {
+    const t = setInterval(() => hookSpotifyQueue() && clearInterval(t), 1000);
+  }
+
+  // ---------------- interface ----------------
+  const ICON =
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM2 19c0-3.3 2.7-6 6-6s6 2.7 6 6v1H2v-1zm13.5 1v-1c0-1.7-.6-3.3-1.6-4.6A6 6 0 0 1 22 19v1h-6.5z"/></svg>';
+
+  const style = document.createElement('style');
+  style.textContent = `
+  /* Visual no padrão da coluna "Fila" do Spotify: títulos brancos, cards cinza, linhas de 48px. */
+  #jam-panel{--jam-green:#1ed760;--jam-muted:#b3b3b3;--jam-card:rgba(255,255,255,.07);--jam-hover:rgba(255,255,255,.1);
+    position:fixed;left:50%;transform:translateX(-50%);top:72px;width:380px;max-height:calc(100vh - 170px);display:none;flex-direction:column;
+    background:#121212;color:#fff;border-radius:8px;box-shadow:0 16px 48px rgba(0,0,0,.6);z-index:9999;font-size:14px;line-height:1.4;overflow:hidden}
+  #jam-panel.open{display:flex}
+  /* Aba na coluna da Fila */
+  #jam-panel.side{position:absolute;left:0;right:0;bottom:0;width:auto;max-height:none;transform:none;border-radius:0;box-shadow:none;z-index:5;background:#121212}
+  /* Página /jam-pc */
+  .jam-page-host{padding:32px 32px 48px}
+  #jam-panel.page{position:static;transform:none;width:100%;max-width:640px;margin:0 auto;max-height:none;box-shadow:none;z-index:auto;background:transparent}
+  #jam-panel.side [data-a="close"],#jam-panel.page [data-a="close"]{display:none}
+  #jam-panel .body{padding:8px 16px 24px;overflow:auto;flex:1}
+  #jam-panel.page .body{padding:0}
+  #jam-panel h3{font-size:16px;font-weight:700;margin:24px 0 8px}
+  #jam-panel p{margin:0}
+  #jam-panel .muted{color:var(--jam-muted);font-size:13px}
+  #jam-panel .small{font-size:12px}
+  #jam-panel .card{background:var(--jam-card);border-radius:8px;padding:16px;position:relative}
+  #jam-panel .card + .card{margin-top:12px}
+  #jam-panel .card .top{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  #jam-panel .code{font-size:28px;font-weight:800;letter-spacing:3px;cursor:pointer;margin:4px 0 12px;display:inline-block}
+  #jam-panel .code:hover{color:var(--jam-green)}
+  #jam-panel .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  #jam-panel input{width:100%;box-sizing:border-box;background:#2a2a2a;border:1px solid transparent;color:#fff;border-radius:4px;padding:10px 12px;font:inherit;outline:none}
+  #jam-panel input:focus{border-color:#fff}
+  #jam-panel input::placeholder{color:#757575}
+  #jam-panel input[type=range]{padding:0;accent-color:var(--jam-green);background:none}
+  #jam-panel label.lbl{display:block;font-size:13px;font-weight:700;margin:12px 0 6px}
+  #jam-panel .field{display:flex;gap:8px;align-items:center}
+  #jam-panel button{font:inherit;cursor:pointer}
+  #jam-panel button.b{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--jam-green);color:#000;border:0;border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;white-space:nowrap}
+  #jam-panel button.b:hover{transform:scale(1.04);background:#3be477}
+  #jam-panel button.g{background:transparent;color:#fff;box-shadow:inset 0 0 0 1px #7c7c7c}
+  #jam-panel button.g:hover{background:transparent;box-shadow:inset 0 0 0 1px #fff}
+  #jam-panel button.s{padding:6px 12px;font-size:13px}
+  #jam-panel button.w{width:100%}
+  #jam-panel .icon-btn{background:none;border:0;color:var(--jam-muted);width:32px;height:32px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;padding:0}
+  #jam-panel .icon-btn:hover{color:#fff;background:var(--jam-hover)}
+  #jam-panel .icon-btn svg.ic{width:16px;height:16px}
+  #jam-panel .play-btn{background:#fff;color:#000;border:0;width:36px;height:36px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;padding:0}
+  #jam-panel .play-btn:hover{transform:scale(1.06)}
+  #jam-panel .play-btn svg.ic{width:16px;height:16px}
+  #jam-panel .or{display:flex;align-items:center;gap:10px;color:var(--jam-muted);font-size:12px;margin:16px 0 8px}
+  #jam-panel .or:before,#jam-panel .or:after{content:"";flex:1;height:1px;background:#2f2f2f}
+  #jam-panel .chips{display:flex;gap:8px;margin:16px 0 4px}
+  #jam-panel .chips button{background:var(--jam-card);color:#fff;border:0;border-radius:999px;padding:6px 12px;font-size:14px}
+  #jam-panel .chips button:hover{background:#2a2a2a}
+  #jam-panel .chips button.on{background:#fff;color:#000}
+  #jam-panel .now{display:flex;gap:12px;align-items:center;padding:8px;margin:0 -8px;border-radius:6px}
+  #jam-panel .now img{width:48px;height:48px;border-radius:4px;object-fit:cover;background:#282828;flex:none}
+  #jam-panel .now .name{font-size:16px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #jam-panel .now .name.playing{color:var(--jam-green)}
+  #jam-panel .ctrl{display:flex;align-items:center;justify-content:center;gap:16px;margin:8px 0 4px}
+  #jam-panel .row{display:flex;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:6px}
+  #jam-panel .row:hover{background:var(--jam-hover)}
+  #jam-panel .row img{width:48px;height:48px;border-radius:4px;object-fit:cover;background:#282828;flex:none}
+  #jam-panel .row .t{flex:1;min-width:0}
+  #jam-panel .row .t div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #jam-panel .row .t .n{font-size:16px}
+  #jam-panel .row .dur{color:var(--jam-muted);font-size:13px}
+  #jam-panel .row .acts{display:none;gap:0}
+  #jam-panel .row:hover .acts{display:flex}
+  #jam-panel .row:hover .dur{display:none}
+  #jam-panel .avatar{width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:700;color:#000;flex:none}
+  #jam-panel .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
+  #jam-badge{font-size:12px;color:var(--jam-muted);white-space:nowrap}
+  #jam-panel svg.ic{width:14px;height:14px;fill:currentColor;flex:none;pointer-events:none}
+  #jam-panel .tag{font-size:11px;font-weight:700;color:#000;background:var(--jam-green);border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}
+  #jam-panel details{margin-top:24px}
+  #jam-panel summary{cursor:pointer;color:var(--jam-muted);font-size:13px}
+  #jam-panel .warn{color:#f5c518;font-size:13px;margin:8px 0}
+  #jam-panel .chips .badge{background:var(--jam-green);color:#000;border-radius:999px;font-size:11px;font-weight:700;padding:0 6px;margin-left:6px}
+  #jam-panel .chips button.on .badge{background:#000;color:#fff}
+  #jam-panel .jam-title{font-size:13px;font-weight:700;color:#fff;margin-top:6px}
+  #jam-panel .chat{display:flex;flex-direction:column;gap:2px;margin:12px 0}
+  /* Aba Chat: topo e campo fixos, só as mensagens rolam. */
+  #jam-panel .body.chatmode{display:flex;flex-direction:column;overflow:hidden}
+  #jam-panel .body.chatmode > *{flex:none}
+  #jam-panel .body.chatmode > .chat-wrap{flex:1 1 auto;min-height:0;position:relative;display:flex;flex-direction:column;margin:12px -8px 0}
+  #jam-panel .body.chatmode .chat{flex:1 1 auto;min-height:0;overflow-y:auto;margin:0;padding:0 8px 8px}
+  #jam-panel.page .body.chatmode > .chat-wrap{flex:none}
+  #jam-panel.page .body.chatmode .chat{max-height:60vh}
+  /* Botão "ir para a última mensagem" */
+  #jam-panel .jump{position:absolute;right:16px;bottom:12px;width:36px;height:36px;border-radius:50%;border:0;padding:0;background:#3e3e3e;color:#fff;
+    box-shadow:0 4px 12px rgba(0,0,0,.5);display:none;align-items:center;justify-content:center;z-index:2}
+  #jam-panel .jump:hover{background:#4d4d4d;transform:scale(1.06)}
+  #jam-panel .jump.show{display:flex}
+  #jam-panel .jump.new{background:var(--jam-green);color:#000}
+  #jam-panel .jump svg.ic{width:16px;height:16px}
+  #jam-panel .chat::-webkit-scrollbar{width:8px}
+  #jam-panel .chat::-webkit-scrollbar-thumb{background:rgba(255,255,255,.25);border-radius:4px}
+  /* Balões: dos outros à esquerda (com nome), os seus à direita em verde. */
+  #jam-panel .msg{display:flex;flex-direction:column;align-items:flex-start;padding:1px 0}
+  #jam-panel .msg .mh{display:flex;align-items:center;gap:8px;margin:10px 0 4px;font-size:13px}
+  #jam-panel .msg .mh .avatar{width:24px;height:24px;font-size:12px}
+  #jam-panel .msg .mt{background:#2a2a2a;border-radius:4px 14px 14px 14px;padding:6px 10px;margin-left:32px;max-width:78%;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+  #jam-panel .msg.cont .mt{border-radius:14px}
+  #jam-panel .msg.me{align-items:flex-end}
+  #jam-panel .msg.me .mh{margin-right:2px}
+  #jam-panel .msg.me .mt{background:var(--jam-green);color:#000;margin-left:0;border-radius:14px 4px 14px 14px}
+  #jam-panel .msg.me.cont .mt{border-radius:14px}
+  #jam-panel .chat-input{padding:12px 0 0;border-top:1px solid #2a2a2a}
+  #jam-panel .row button:disabled{opacity:.4;cursor:default;transform:none}
+  #jam-panel .perm{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid #222;cursor:pointer}
+  #jam-panel .perm > span{display:flex;flex-direction:column;gap:2px;min-width:0}
+  #jam-panel .perm b{font-weight:600}
+  #jam-panel input.sw{appearance:none;-webkit-appearance:none;width:40px;height:22px;flex:none;border-radius:999px;background:#535353;position:relative;cursor:pointer;padding:0;border:0;transition:background .15s}
+  #jam-panel input.sw:before{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+  #jam-panel input.sw:checked{background:var(--jam-green)}
+  #jam-panel input.sw:checked:before{left:21px}
+  #jam-panel .person{padding:2px 0 6px;border-bottom:1px solid #1f1f1f}
+  #jam-panel .roles{display:flex;gap:8px;flex-wrap:wrap;padding:0 0 6px 52px}
+  #jam-panel .roles .on{box-shadow:inset 0 0 0 1px var(--jam-green);color:var(--jam-green)}
+  #jam-panel .tag.co{background:#509bf5}
+  #jam-panel .update.away{background:rgba(245,197,24,.1);border-color:rgba(245,197,24,.4)}
+  #jam-panel .update{display:flex;align-items:center;gap:10px;justify-content:space-between;background:rgba(30,215,96,.12);border:1px solid rgba(30,215,96,.35);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
+  `;
+  document.head.appendChild(style);
+
+  // Ícones (SVG simples, herdam a cor do texto).
+  const svg = (d) => `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="${d}"/></svg>`;
+  const IC = {
+    play: svg('M4 2.5v11l9.5-5.5z'),
+    pause: svg('M3.5 2h3v12h-3zM9.5 2h3v12h-3z'),
+    prev: svg('M2.5 2h2v12h-2zM13.5 2.5v11L5.5 8z'),
+    next: svg('M11.5 2h2v12h-2zM2.5 2.5v11l8-5.5z'),
+    up: svg('M8 3.5l5 6H3z'),
+    down: svg('M8 12.5l-5-6h10z'),
+    close: svg('M3.5 2.1 8 6.6l4.5-4.5 1.4 1.4L9.4 8l4.5 4.5-1.4 1.4L8 9.4l-4.5 4.5-1.4-1.4L6.6 8 2.1 3.5z'),
+    leave: svg('M2 2h7v2H4v8h5v2H2zM10.5 4.5 14 8l-3.5 3.5V9H6V7h4.5z'),
+    link: svg('M6.5 9.5l3-3M5 7.5 3.5 9a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5 12.5 7A2.5 2.5 0 0 0 9 3.5L7.5 5').replace('<path', '<path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"'),
+  };
+  // Link de convite: mesmo endereço do servidor, em https, na página /j/CODIGO.
+  const httpBase = () => cfg.server.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/+$/, '');
+  const inviteUrl = (code) => httpBase() + '/j/' + code;
+  // a > b em versões x.y.z
+  function newerVersion(a, b) {
+    const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+    for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+    return false;
+  }
+
+  const panel = document.createElement('div');
+  panel.id = 'jam-panel';
+  document.body.appendChild(panel);
+  let tab = 'queue';
+
+  // Com o custom app "jam-pc" instalado, a Jam tem página própria (/jam-pc; /jam é da Jam nativa do Spotify). Sem ele, cai no painel flutuante.
+  const hasPage = () => {
+    const apps = (Spicetify.Config && Spicetify.Config.custom_apps) || [];
+    return Array.isArray(apps) && apps.includes('jam-pc');
+  };
+  // ---------------- aba "Jam" na coluna da Fila ----------------
+  // Fica ao lado de "Fila" e "Tocado recentemente". Isso mexe no DOM do Spotify, então é tudo defensivo:
+  // se a estrutura mudar numa atualização, a aba não aparece e o botão Jam abre a página /jam-pc.
+  let sideActive = false;
+  function sideParts() {
+    const q = document.getElementById('queue-tab');
+    const list = q && q.closest('[role="tablist"]');
+    const header = q && q.closest('.main-nowPlayingView-headerContainer');
+    const area = header && header.parentElement;
+    return list && area ? { q, list, header, area } : null;
+  }
+  function showSide(on) {
+    const parts = sideParts();
+    sideActive = !!on && !!parts;
+    const tabBtn = document.getElementById('jam-tab');
+    if (tabBtn) tabBtn.setAttribute('aria-selected', String(sideActive));
+    if (parts) parts.list.classList.toggle('jam-tab-on', sideActive);
+    if (sideActive) {
+      parts.list.querySelectorAll('[role="tab"]:not(#jam-tab)').forEach((b) => b.setAttribute('aria-selected', 'false'));
+      parts.area.style.position = 'relative';
+      panel.style.top = parts.header.offsetHeight + 'px';
+      if (panel.parentElement !== parts.area) parts.area.appendChild(panel);
+      panel.classList.remove('page');
+      panel.classList.add('side', 'open');
+      render();
+    } else if (panel.classList.contains('side')) {
+      panel.classList.remove('side', 'open');
+      panel.style.top = '';
+      document.body.appendChild(panel);
+    }
+  }
+  function ensureSideTab() {
+    const parts = sideParts();
+    if (!parts) return;
+    if (!document.getElementById('jam-tab')) {
+      const b = parts.q.cloneNode(false); // mesmas classes visuais das abas do Spotify
+      b.id = 'jam-tab';
+      b.textContent = 'Jam';
+      b.removeAttribute('aria-controls');
+      b.removeAttribute('data-encore-tab-id');
+      b.setAttribute('aria-selected', String(sideActive));
+      b.tabIndex = -1;
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showSide(true);
+      });
+      parts.list.appendChild(b);
+    }
+    if (!parts.list.dataset.jamHooked) {
+      parts.list.dataset.jamHooked = '1';
+      // Clicou em "Fila" ou "Tocado recentemente": esconde a Jam e devolve a seleção para a aba clicada.
+      parts.list.addEventListener(
+        'click',
+        (e) => {
+          const t = e.target.closest('[role="tab"]');
+          if (t && t.id !== 'jam-tab' && sideActive) {
+            showSide(false);
+            t.setAttribute('aria-selected', 'true');
+          }
+        },
+        true
+      );
+    }
+    if (sideActive && panel.parentElement !== parts.area) showSide(true);
+  }
+  let sidePending = false;
+  new MutationObserver(() => {
+    if (sidePending) return;
+    sidePending = true;
+    requestAnimationFrame(() => {
+      sidePending = false;
+      ensureSideTab();
+    });
+  }).observe(document.body, { childList: true, subtree: true });
+
+  function openPage() {
+    if (!hasPage()) return false;
+    try {
+      if (Spicetify.Platform.History.location.pathname !== '/jam-pc') Spicetify.Platform.History.push('/jam-pc');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function openJam() {
+    // 1º: aba na coluna da Fila (abre a coluna se estiver fechada). 2º: página. 3º: painel flutuante.
+    if (sideParts()) return showSide(true);
+    const queueBtn = document.querySelector('[data-testid="control-button-queue"]');
+    if (queueBtn) {
+      queueBtn.click();
+      setTimeout(() => {
+        ensureSideTab();
+        if (sideParts()) showSide(true);
+        else if (!openPage()) {
+          panel.classList.add('open');
+          render();
+        }
+      }, 400);
+      return;
+    }
+    if (openPage()) return;
+    panel.classList.add('open');
+    render();
+  }
+  window.JamUI = {
+    mount(el) {
+      if (sideActive) showSide(false);
+      el.appendChild(panel);
+      panel.classList.add('page', 'open');
+      render();
+    },
+    unmount(el) {
+      if (panel.parentElement === el) document.body.appendChild(panel);
+      panel.classList.remove('page', 'open');
+    },
+  };
+
+  new Spicetify.Topbar.Button('Jam', ICON, () => {
+    if (sideActive) return showSide(false);
+    if (!hasPage() && panel.classList.contains('open') && !panel.classList.contains('side')) return panel.classList.remove('open');
+    openJam();
+  });
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  }
+  function fmt(ms) {
+    ms = Math.max(0, ms | 0);
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  }
+  function syncText(d) {
+    if (d == null) return { txt: '—', color: '#777' };
+    const a = Math.abs(d);
+    const color = a <= 80 ? '#1db954' : a <= 250 ? '#f5c518' : '#e22134';
+    return { txt: `${d > 0 ? '+' : ''}${Math.round(d)} ms`, color };
+  }
+  function row(item, acts) {
+    return `<div class="row" data-id="${esc(item.id)}">
+      <img src="${esc(item.image)}" onerror="this.style.visibility='hidden'">
+      <div class="t"><div class="n">${esc(item.name || item.uri)}</div><div class="muted">${esc(item.artists)}${
+        item.addedBy ? ` · por ${esc(item.addedBy)}` : ''
+      }</div></div>
+      <span class="dur">${item.durationMs ? fmt(item.durationMs) : ''}</span>
+      ${acts ? `<div class="acts">${acts}</div>` : ''}</div>`;
+  }
+  const AVATAR_COLORS = ['#1ed760', '#509bf5', '#f573a0', '#ffc864', '#b49bc8', '#4ccfc0', '#ff6437'];
+  function avatar(name) {
+    let h = 0;
+    for (const ch of String(name || '?')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return `<div class="avatar" style="background:${AVATAR_COLORS[h % AVATAR_COLORS.length]}">${esc(
+      (String(name || '?').trim()[0] || '?').toUpperCase()
+    )}</div>`;
+  }
+  const ib = (a, icon, title) => `<button class="icon-btn" data-a="${a}" title="${title}">${icon}</button>`;
+
+  function renderSyncBadge() {
+    const el = panel.querySelector('#jam-badge');
+    if (!el) return;
+    const st = syncText(S.drift);
+    el.innerHTML = `<span class="dot" style="background:${st.color}"></span>${st.txt}`;
+    const prog = panel.querySelector('#jam-prog');
+    if (prog && S.room && S.room.playback.item) {
+      const p = S.room.playback;
+      const pos = Math.max(0, p.playing ? p.positionMs + (serverNow() - p.at) : p.positionMs);
+      prog.textContent = `${fmt(pos)} / ${fmt(p.item.durationMs || P.getDuration())}`;
+    }
+  }
+
+  function renderMembers() {
+    if (tab === 'people' && panel.classList.contains('open')) render();
+  }
+
+  // Redesenha sem perder o que a pessoa está digitando nem a posição da rolagem.
+  function render() {
+    if (!panel.classList.contains('open')) return;
+    const keep = {};
+    panel.querySelectorAll('input[id]:not([type=range]):not([type=checkbox])').forEach((i) => (keep[i.id] = i.value));
+    const act = document.activeElement;
+    const focusId = act && panel.contains(act) && act.id ? act.id : null;
+    const sel = focusId && typeof act.selectionStart === 'number' ? [act.selectionStart, act.selectionEnd] : null;
+    const scroller = () => panel.querySelector('.chat') || panel.querySelector('.body');
+    const oldBody = scroller();
+    const oldTop = oldBody ? oldBody.scrollTop : 0;
+    const atBottom = !oldBody || oldBody.scrollHeight - oldBody.scrollTop - oldBody.clientHeight < 40;
+    const wasTab = panel.dataset.jamView;
+
+    renderInner();
+
+    panel.dataset.jamView = inJam() ? tab : '';
+    for (const id in keep) {
+      const el = panel.querySelector('#' + id);
+      if (el) el.value = keep[id];
+    }
+    if (focusId) {
+      const el = panel.querySelector('#' + focusId);
+      if (el) {
+        el.focus();
+        if (sel && el.setSelectionRange) el.setSelectionRange(sel[0], sel[1]);
+      }
+    }
+    const body = scroller();
+    if (body) {
+      if (inJam() && tab === 'chat' && (atBottom || wasTab !== 'chat')) body.scrollTop = body.scrollHeight;
+      else if (wasTab === panel.dataset.jamView) body.scrollTop = oldTop;
+    }
+    updateJump();
+  }
+
+  // Mostra o botão de descer quando a conversa não está no fim (verde se chegou mensagem nova).
+  function updateJump() {
+    const c = panel.querySelector('.chat');
+    const b = panel.querySelector('.jump');
+    if (!c || !b) return;
+    const away = c.scrollHeight - c.scrollTop - c.clientHeight > 80;
+    if (!away) S.chatNew = false;
+    b.classList.toggle('show', away);
+    b.classList.toggle('new', away && !!S.chatNew);
+  }
+  panel.addEventListener(
+    'scroll',
+    (e) => {
+      if (e.target.classList && e.target.classList.contains('chat')) updateJump();
+    },
+    true
+  );
+
+  function lobbyHtml() {
+    const list = S.lobby || [];
+    if (!list.length) return '';
+    return `<div class="card"><h3 style="margin:0 0 4px">Jams salvas</h3>${list
+      .map((j) => {
+        const st = j.active
+          ? `<span class="dot" style="background:#1ed760"></span>Ligada · ${j.online} ${j.online === 1 ? 'pessoa' : 'pessoas'}`
+          : 'Desligada';
+        const btn = j.active
+          ? `<button class="b s" data-a="enter">Entrar</button>`
+          : j.mine
+          ? `<button class="b s" data-a="enter" title="Liga a Jam e entra">Ligar</button>`
+          : `<button class="b g s" disabled title="Só o dono liga">Desligada</button>`;
+        return `<div class="row" data-code="${esc(j.code)}">${avatar(j.name)}<div class="t"><div class="n">${esc(j.name)}${
+          j.mine ? '<span class="tag">Sua</span>' : ''
+        }</div><div class="muted">${st} · ${esc(j.code)}</div></div>${btn}${j.mine ? '' : ib('forget', IC.close, 'Tirar da lista')}</div>`;
+      })
+      .join('')}</div>`;
+  }
+
+  function chatHtml() {
+    let last = null;
+    const msgs = S.chat
+      .map((m) => {
+        const head = !last || last.uid !== m.uid || m.at - last.at > 5 * 60 * 1000;
+        last = m;
+        const time = new Date(m.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const me = m.uid === cfg.uid;
+        const top = !head
+          ? ''
+          : me
+          ? `<div class="mh"><span class="muted small">${time}</span></div>`
+          : `<div class="mh">${avatar(m.name)}<b>${esc(m.name || 'Alguém')}</b><span class="muted small">${time}</span></div>`;
+        return `<div class="msg ${me ? 'me' : ''} ${head ? '' : 'cont'}" title="${esc(time)}">${top}<div class="mt">${esc(m.text)}</div></div>`;
+      })
+      .join('');
+    return `<div class="chat-wrap"><div class="chat">${msgs || '<p class="muted" style="margin:16px 0">Nenhuma mensagem ainda. Diga oi para a galera!</p>'}</div>
+      <button class="jump" data-a="jump" title="Ir para a última mensagem">${svg('M7 2h2v8.2l3.3-3.3 1.4 1.4L8 14 2.3 8.3l1.4-1.4L7 10.2z')}</button></div>
+      ${
+        can('chat')
+          ? '<div class="field chat-input"><input id="jam-chat" placeholder="Mensagem para a Jam" maxlength="500" autocomplete="off"><button class="b s" data-a="chat">Enviar</button></div>'
+          : '<p class="muted small chat-input">O anfitrião desligou o chat para convidados.</p>'
+      }`;
+  }
+
+  const PERM_LIST = [
+    ['control', 'Tocar e pular', 'Tocar, pular, voltar, arrastar a música e escolher o que toca'],
+    ['add', 'Adicionar músicas', 'Colocar músicas, álbuns e playlists na fila'],
+    ['reorder', 'Reordenar a fila', 'Subir e descer músicas na fila'],
+    ['remove', 'Remover músicas dos outros', 'As próprias músicas cada um sempre pode tirar'],
+    ['chat', 'Usar o chat', 'Mandar mensagens para a Jam'],
+  ];
+  function guestSummary() {
+    const p = perms();
+    const yes = PERM_LIST.filter(([k]) => p[k]).map(([, t]) => t.toLowerCase());
+    return yes.length ? `Você pode: ${yes.join(', ')}.` : 'Você pode pausar e ouvir.';
+  }
+
+  function renderInner() {
+    const conn =
+      (S.connected ? '' : `<p class="warn">Sem conexão com o servidor. Tentando de novo…</p>`) +
+      (S.remote && inJam()
+        ? `<div class="update away"><span>Você está ouvindo em <b>${esc(S.remote)}</b>. A Jam não mexe nesse aparelho; toque pelo PC para voltar a sincronizar.</span></div>`
+        : '') +
+      (S.latest
+        ? `<div class="update"><span>Versão nova da Jam: <b>v${esc(S.latest)}</b> (você tem v${JAM_VERSION})</span><button class="b g s" data-a="update">Baixar</button></div>`
+        : '');
+    const serverBox = `
+      <details><summary>Avançado</summary>
+        <label class="lbl">Servidor</label>
+        <div class="field"><input id="jam-server" value="${esc(cfg.server)}"><button class="b g s" data-a="server">Salvar</button></div>
+      </details>
+      <p class="muted small" style="margin-top:14px;text-align:center">Jam para PC v${JAM_VERSION}</p>`;
+
+    if (!inJam()) {
+      panel.innerHTML = `
+        <div class="body">
+          ${conn}
+          <div class="card">
+            <div class="top"><h3 style="margin:0">Ouça junto no PC</h3>${ib('close', IC.close, 'Fechar')}</div>
+            <p class="muted" style="margin:4px 0 4px">Todo mundo no mesmo segundo da música, com uma fila que todos podem montar.</p>
+            <label class="lbl" for="jam-name">Seu nome</label>
+            <input id="jam-name" value="${esc(myName())}" maxlength="40">
+            <button class="b w" data-a="create" style="margin-top:12px">Criar uma Jam</button>
+            <div class="or">ou entre com um código</div>
+            <div class="field">
+              <input id="jam-code" placeholder="Ex.: K7Q2MZ" maxlength="12" style="text-transform:uppercase;letter-spacing:2px">
+              <button class="b g" data-a="join">Entrar</button>
+            </div>
+          </div>
+          ${lobbyHtml()}
+          ${serverBox}
+        </div>`;
+      return;
+    }
+
+    const r = S.room;
+    const p = r.playback;
+    const now = p.item;
+    const ctrl = canControl();
+    let content = '';
+
+    if (tab === 'queue') {
+      const controls = ctrl
+        ? `<div class="ctrl">${ib('prev', IC.prev, 'Anterior')}<button class="play-btn" data-a="${p.playing ? 'pause' : 'play'}" title="${
+            p.playing ? 'Pausar para todos' : 'Tocar para todos'
+          }">${p.playing ? IC.pause : IC.play}</button>${ib('next', IC.next, 'Próxima')}</div>`
+        : p.playing
+        ? `<div class="ctrl"><button class="b g s" data-a="pause">${IC.pause}<span>Pausar para todos</span></button></div>`
+        : '<p class="muted small" style="text-align:center;margin:8px 0">Pausado. Só o anfitrião pode voltar a tocar.</p>';
+      content = `
+        <h3>Tocando agora</h3>
+        <div class="now">
+          <img src="${esc(now ? now.image : '')}" onerror="this.style.visibility='hidden'">
+          <div style="flex:1;min-width:0">
+            <div class="name ${now && p.playing ? 'playing' : ''}">${esc(now ? now.name : 'Nada tocando')}</div>
+            <div class="muted">${esc(now ? now.artists : 'Adicione músicas para começar')}</div>
+          </div>
+          <span class="muted small" id="jam-prog"></span>
+        </div>
+        ${now ? controls : ''}
+        <h3>Próximas${r.queue.length ? ` <span class="muted" style="font-weight:400">· ${r.queue.length}</span>` : ''}</h3>
+        ${
+          r.queue.length
+            ? r.queue
+                .map((q, i) =>
+                  row(
+                    q,
+                    (ctrl ? ib('playnow', IC.play, 'Tocar agora') : '') +
+                      (can('reorder') && i > 0 ? ib('up', IC.up, 'Subir') : '') +
+                      (can('reorder') && i < r.queue.length - 1 ? ib('down', IC.down, 'Descer') : '') +
+                      (can('remove') || q.addedByUid === cfg.uid ? ib('rm', IC.close, 'Remover') : '')
+                  )
+                )
+                .join('')
+            : `<p class="muted">A fila está vazia.</p><p class="muted small" style="margin-top:6px">${
+                can('add')
+                  ? 'Use "Adicionar à fila" do Spotify (botão direito ou tecla Q), até pelo celular: a música vem para a Jam.'
+                  : 'O anfitrião desligou adicionar músicas para convidados.'
+              }</p>`
+        }`;
+    } else if (tab === 'history') {
+      // mais recente primeiro, cada música uma vez só
+      const seen = new Set();
+      const list = r.history.slice().reverse().filter((h) => !seen.has(h.uri) && seen.add(h.uri));
+      content = `<h3>Tocadas na Jam${list.length ? ` <span class="muted" style="font-weight:400">· ${list.length}</span>` : ''}</h3>${
+        list.length ? list.map((h) => row(h, '')).join('') : '<p class="muted">Nenhuma música tocou ainda.</p>'
+      }`;
+    } else if (tab === 'chat') {
+      S.unread = 0;
+      content = chatHtml();
+    } else if (tab === 'people') {
+      content =
+        `<h3>Na Jam <span class="muted" style="font-weight:400">· ${r.members.filter((m) => m.online).length} online</span></h3>` +
+        r.members
+          .map((m) => {
+            const st = syncText(m.drift);
+            const co = (r.cohosts || []).includes(m.uid);
+            const roleBtns =
+              isHost() && m.uid !== cfg.uid
+                ? `<div class="roles"><button class="b g s ${co ? 'on' : ''}" data-a="cohost" title="Co-anfitrião controla a música e a fila como o anfitrião">${
+                    co ? 'Tirar co-anfitrião' : 'Tornar co-anfitrião'
+                  }</button><button class="b g s" data-a="host">${S.confirmHost === m.uid ? 'Confirmar: passar' : 'Passar anfitrião'}</button></div>`
+                : '';
+            return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name)}<div class="t"><div class="n">${esc(m.name)}${
+              m.uid === cfg.uid ? ' <span class="muted">(você)</span>' : ''
+            }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}</div><div class="muted">${
+              !m.online ? 'offline' : m.device ? `<span class="dot" style="background:#777"></span>ouvindo em ${esc(m.device)} (fora da sincronia)` : `<span class="dot" style="background:${st.color}"></span>${st.txt}`
+            }</div></div></div>${roleBtns}</div>`;
+          })
+          .join('') +
+        `<p class="muted small" style="margin-top:12px">O número mostra quanto cada PC está adiantado (+) ou atrasado (−). Verde = até 80 ms.</p>`;
+    } else {
+      content = `
+        <h3>Seu nome</h3>
+        <div class="field"><input id="jam-name" value="${esc(myName())}" maxlength="40"><button class="b g s" data-a="savename">Salvar</button></div>
+        ${
+          isHost()
+            ? `<h3>O que os convidados podem fazer</h3>
+               <p class="muted small" style="margin-bottom:4px">Você e os co-anfitriões podem tudo. Pausar para todos qualquer pessoa pode, sempre.</p>
+               ${PERM_LIST.map(
+                 ([k, t, d]) => `<label class="perm"><span><b>${t}</b><span class="muted small">${d}</span></span><input type="checkbox" class="sw" data-perm="${k}" ${
+                   perms()[k] ? 'checked' : ''
+                 }></label>`
+               ).join('')}
+               <p class="muted small" style="margin-top:8px">Para dar controle total a alguém, use <b>Tornar co-anfitrião</b> na aba Pessoas.</p>
+               <h3>Quando a fila acabar</h3>
+               <label class="perm"><span><b>Tocar recomendações</b><span class="muted small">Segue com as recomendações do Spotify do anfitrião, todo mundo junto. Desligado: a Jam para no fim.</span></span><input type="checkbox" class="sw" id="jam-autoplay" ${
+                 autoplayOn() ? 'checked' : ''
+               }></label>`
+            : `<h3>Seu papel</h3><p class="muted small">${
+                isCohost() ? 'Você é co-anfitrião: controla a música e a fila.' : 'Convidado. ' + guestSummary()
+              }</p>`
+        }
+        ${
+          r.saved && r.saved.ownerUid === cfg.uid
+            ? `<h3>Jam salva</h3>
+               <p class="muted small">O código ${esc(r.code)} é sempre o mesmo. Você liga e desliga quando quiser.</p>
+               <div class="field" style="margin-top:8px"><input id="jam-rename" value="${esc(r.saved.name)}" maxlength="40"><button class="b g s" data-a="rename">Renomear</button></div>
+               <div class="actions" style="margin-top:8px"><button class="b g s" data-a="unsave">Deixar de salvar</button></div>
+               <p class="muted small" style="margin-top:6px">Se deixar de salvar, ela vira uma Jam comum e some depois de 6 h vazia.</p>`
+            : ''
+        }
+        <h3>Ajuste fino de atraso</h3>
+        <p class="muted small">Use se o seu som sai atrasado (ex.: fone bluetooth). Valor positivo adianta a sua reprodução.</p>
+        <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
+        <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · ajuste aprendido: ${Math.round(S.seekLatency)} ms · ping: ${S.rtt} ms</div>
+        ${serverBox}`;
+    }
+
+    const online = r.members.filter((m) => m.online).length;
+    panel.innerHTML = `
+      <div class="body${tab === 'chat' ? ' chatmode' : ''}">${conn}
+        <div class="card">
+          ${r.saved ? `<div class="jam-title">${esc(r.saved.name)}<span class="tag">Salva</span></div>` : ''}
+          <div class="top"><span class="muted">Jam · ${online} ${online === 1 ? 'pessoa' : 'pessoas'}</span>
+            <span style="display:flex;align-items:center;gap:4px"><span id="jam-badge"></span>${ib('leave', IC.leave, 'Sair da Jam')}${ib('close', IC.close, 'Fechar')}</span></div>
+          <div class="code" data-a="copy" title="Clique para copiar o código">${esc(r.code)}</div>
+          <div class="actions"><button class="b s" data-a="invite">${IC.link}<span>Copiar link de convite</span></button>${
+            !r.saved && isHost() && !S.saving ? '<button class="b g s" data-a="save" title="Código fixo: você liga e desliga quando quiser">Salvar Jam</button>' : ''
+          }${
+            r.saved && r.saved.ownerUid === cfg.uid
+              ? `<button class="b g s" data-a="off">${S.confirmOff ? 'Confirmar: desligar para todos' : 'Desligar'}</button>`
+              : ''
+          }</div>
+          ${
+            S.saving && !r.saved
+              ? `<label class="lbl" for="jam-savename">Nome da Jam</label>
+                 <div class="field"><input id="jam-savename" value="${esc('Jam de ' + myName())}" maxlength="40"><button class="b s" data-a="savejam">Salvar</button>${ib('cancelsave', IC.close, 'Cancelar')}</div>
+                 <p class="muted small" style="margin-top:6px">O código ${esc(r.code)} fica fixo e a Jam não expira. Fila e chat ficam guardados quando você desliga.</p>`
+              : ''
+          }
+        </div>
+        <div class="chips">
+          <button class="${tab === 'queue' ? 'on' : ''}" data-tab="queue">Fila</button>
+          <button class="${tab === 'chat' ? 'on' : ''}" data-tab="chat">Chat${S.unread && tab !== 'chat' ? `<span class="badge">${S.unread}</span>` : ''}</button>
+          <button class="${tab === 'people' ? 'on' : ''}" data-tab="people">Pessoas</button>
+          <button class="${tab === 'history' ? 'on' : ''}" data-tab="history">Histórico</button>
+          <button class="${tab === 'settings' ? 'on' : ''}" data-tab="settings">Ajustes</button>
+        </div>
+        ${content}
+      </div>`;
+    renderSyncBadge();
+  }
+
+  panel.addEventListener('click', async (e) => {
+    const tabBtn = e.target.closest('#jam-panel [data-tab]');
+    if (tabBtn) {
+      tab = tabBtn.dataset.tab;
+      return render();
+    }
+    const el = e.target.closest('[data-a]');
+    if (!el) return;
+    const a = el.dataset.a;
+    const rowEl = el.closest('[data-id]');
+    const id = rowEl && rowEl.dataset.id;
+    const val = (sel) => (panel.querySelector(sel) || {}).value || '';
+
+    switch (a) {
+      case 'close':
+        return panel.classList.remove('open');
+      case 'jump': {
+        const c = panel.querySelector('.chat');
+        S.chatNew = false;
+        if (c) c.scrollTo({ top: c.scrollHeight, behavior: 'smooth' });
+        return;
+      }
+      case 'chat': {
+        const input = panel.querySelector('#jam-chat');
+        const text = (input && input.value.trim()) || '';
+        if (!text) return;
+        if (!send({ t: 'chat', text })) return notify('Jam: sem conexão', true);
+        input.value = '';
+        input.focus();
+        return;
+      }
+      case 'enter': {
+        const code = el.closest('[data-code]').dataset.code;
+        cfg.name = val('#jam-name').trim() || cfg.name;
+        S.wantRoom = code;
+        tab = 'queue';
+        return send({ t: 'join', code, uid: cfg.uid, name: myName() });
+      }
+      case 'forget': {
+        const code = el.closest('[data-code]').dataset.code;
+        cfg.savedJams = cfg.savedJams.filter((j) => j.code !== code);
+        S.lobby = (S.lobby || []).filter((j) => j.code !== code);
+        return render();
+      }
+      case 'save':
+        S.saving = true;
+        render();
+        setTimeout(() => {
+          const i = panel.querySelector('#jam-savename');
+          if (i) (i.focus(), i.select());
+        }, 0);
+        return;
+      case 'cancelsave':
+        S.saving = false;
+        return render();
+      case 'savejam':
+        S.saving = false;
+        send({ t: 'room:save', name: val('#jam-savename').trim() });
+        return notify('Jam salva: o código fica sempre o mesmo');
+      case 'rename':
+        send({ t: 'room:save', name: val('#jam-rename').trim() });
+        return notify('Jam: nome salvo');
+      case 'unsave':
+        return send({ t: 'room:unsave' });
+      case 'off':
+        if (!S.confirmOff) {
+          S.confirmOff = true;
+          render();
+          setTimeout(() => {
+            S.confirmOff = false;
+            render();
+          }, 4000);
+          return;
+        }
+        S.confirmOff = false;
+        return send({ t: 'room:off' });
+      case 'create':
+        cfg.name = val('#jam-name').trim();
+        if (!S.connected) return notify('Jam: sem conexão com o servidor', true);
+        return send({ t: 'create', uid: cfg.uid, name: myName() });
+      case 'join': {
+        cfg.name = val('#jam-name').trim() || cfg.name;
+        const code = val('#jam-code').trim().toUpperCase();
+        if (!code) return;
+        S.wantRoom = code;
+        if (!S.connected) return notify('Jam: sem conexão, vou entrar assim que conectar');
+        return send({ t: 'join', code, uid: cfg.uid, name: myName() });
+      }
+      case 'server': {
+        const v = val('#jam-server').trim();
+        if (!/^wss?:\/\//.test(v)) return notify('Jam: use ws:// ou wss://', true);
+        cfg.server = v;
+        S.reconnectDelay = 1000;
+        connect();
+        return notify('Jam: servidor salvo');
+      }
+      case 'savename':
+        cfg.name = val('#jam-name').trim();
+        if (S.room) send({ t: 'join', code: S.room.code, uid: cfg.uid, name: myName() });
+        return notify('Jam: nome salvo');
+      case 'leave':
+        send({ t: 'leave' });
+        S.room = null;
+        S.wantRoom = '';
+        cfg.lastRoom = '';
+        return render();
+      case 'copy':
+        try {
+          await Spicetify.Platform.ClipboardAPI.copy(S.room.code);
+        } catch {
+          try {
+            await navigator.clipboard.writeText(S.room.code);
+          } catch {}
+        }
+        return notify(`Código ${S.room.code} copiado`);
+      case 'update':
+        // Baixa o instalador; ele atualiza a extensão e reaplica no Spotify.
+        window.open(httpBase() + '/download');
+        return;
+      case 'invite': {
+        const link = inviteUrl(S.room.code);
+        try {
+          await Spicetify.Platform.ClipboardAPI.copy(link);
+        } catch {
+          try {
+            await navigator.clipboard.writeText(link);
+          } catch {}
+        }
+        return notify('Link de convite copiado: ' + link);
+      }
+      case 'play':
+      case 'pause':
+      case 'next':
+      case 'prev':
+        return send({ t: 'cmd', op: a });
+      case 'playnow':
+        return send({ t: 'cmd', op: 'playNow', id });
+      case 'rm':
+        return send({ t: 'queue:remove', id });
+      case 'up':
+      case 'down': {
+        const idx = S.room.queue.findIndex((q) => q.id === id);
+        return send({ t: 'queue:move', id, to: idx + (a === 'up' ? -1 : 1) });
+      }
+      case 'cohost': {
+        const uid = el.closest('[data-uid]').dataset.uid;
+        return send({ t: 'role', uid, cohost: !(S.room.cohosts || []).includes(uid) });
+      }
+      case 'host': {
+        const uid = el.closest('[data-uid]').dataset.uid;
+        if (S.confirmHost !== uid) {
+          S.confirmHost = uid;
+          render();
+          setTimeout(() => {
+            if (S.confirmHost === uid) (S.confirmHost = null), render();
+          }, 4000);
+          return;
+        }
+        S.confirmHost = null;
+        send({ t: 'transfer', uid });
+        return notify('Jam: anfitrião passado. Você continua como co-anfitrião.');
+      }
+      case 'addcurrent': {
+        const it = itemFromPlayer();
+        if (!it || !/^spotify:(track|episode):/.test(it.uri || '')) {
+          return notify('Jam: não achei a música que está tocando no seu Spotify', true);
+        }
+        return send({ t: 'queue:add', item: it });
+      }
+      case 'link': {
+        const raw = val('#jam-link').trim();
+        const m = raw.match(/(track|episode|album|playlist)[/:]([A-Za-z0-9]{10,40})/);
+        if (!m) return notify('Jam: link inválido', true);
+        panel.querySelector('#jam-link').value = '';
+        return addUris([`spotify:${m[1]}:${m[2]}`], false);
+      }
+    }
+  });
+
+  // Enter envia: chat, código, link e nome da Jam.
+  panel.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey) return;
+    const map = { 'jam-chat': 'chat', 'jam-code': 'join', 'jam-link': 'link', 'jam-savename': 'savejam', 'jam-rename': 'rename' };
+    const a = map[e.target.id];
+    if (!a) return;
+    e.preventDefault();
+    const btn = panel.querySelector(`[data-a="${a}"]`);
+    if (btn) btn.click();
+  });
+
+  panel.addEventListener('input', (e) => {
+    if (e.target.id === 'jam-offset') {
+      cfg.offset = Number(e.target.value);
+      const v = panel.querySelector('#jam-offset-v');
+      if (v) v.textContent = `${cfg.offset} ms`;
+    }
+  });
+  panel.addEventListener('change', (e) => {
+    if (e.target.id === 'jam-autoplay') send({ t: 'settings', autoplay: e.target.checked });
+    if (e.target.id === 'jam-guests') send({ t: 'settings', guestsControl: e.target.checked });
+    if (e.target.dataset && e.target.dataset.perm) send({ t: 'settings', perms: { [e.target.dataset.perm]: e.target.checked } });
+  });
+
+  // Atualiza o tempo da música no painel.
+  setInterval(() => panel.classList.contains('open') && renderSyncBadge(), 1000);
+
+  // Nome padrão = nome da conta do Spotify.
+  (async () => {
+    try {
+      const u = await Spicetify.Platform.UserAPI.getUser();
+      S.displayName = u && (u.displayName || u.username);
+    } catch {}
+  })();
+
+  // Link de convite: a página /j/CODIGO abre spotify:search:jam-CODIGO; aqui a gente pega essa busca e entra.
+  function checkInvite(loc) {
+    const m = decodeURIComponent((loc && loc.pathname) || '').match(/^\/search\/jam-([A-Za-z0-9]{4,12})\b/i);
+    if (!m) return;
+    const code = m[1].toUpperCase();
+    try {
+      Spicetify.Platform.History.replace('/');
+    } catch {}
+    tab = 'queue';
+    openJam();
+    if (S.room && S.room.code === code) {
+      render();
+      return notify(`Jam: você já está na Jam ${code}`);
+    }
+    S.wantRoom = code;
+    if (S.connected) send({ t: 'join', code, uid: cfg.uid, name: myName() });
+    else notify(`Jam: conectando para entrar na Jam ${code}…`);
+    render();
+  }
+  // Spicetify.Platform.History pode ainda não existir quando a extensão carrega: espera ficar pronto.
+  (function watchHistory() {
+    const H = Spicetify.Platform && Spicetify.Platform.History;
+    if (!H || !H.listen) return setTimeout(watchHistory, 500);
+    // Conforme a versão, listen entrega (location, action) ou ({ location, action }).
+    H.listen((a, b) => checkInvite(a && typeof a.pathname === 'string' ? a : (a && a.location) || b));
+    checkInvite(H.location);
+  })();
+
+  connect();
+})();

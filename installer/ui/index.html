@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Jam para PC</title>
+<style>
+  :root { color-scheme: dark; --green: #1db954; --bg: #121212; --card: #1e1e1e; --muted: #a7a7a7; --red: #f15e6c; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { background: var(--bg); color: #fff; font: 14px/1.45 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; user-select: none; }
+  header { background: linear-gradient(135deg, #1db954, #127a37); padding: 18px 24px 16px; color: #000; }
+  header .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 22px; }
+  header .brand svg { width: 28px; height: 28px; }
+  header p { margin: 6px 0 0; font-size: 13px; opacity: .8; }
+  main { flex: 1; padding: 16px 24px 12px; overflow: auto; }
+  h2 { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 10px; }
+  ol.steps { list-style: none; margin: 0 0 12px; padding: 0; }
+  ol.steps li { display: flex; gap: 12px; align-items: flex-start; padding: 6px 0; }
+  .ico { flex: none; width: 20px; height: 20px; border-radius: 50%; border: 2px solid #3e3e3e; display: grid; place-items: center; margin-top: 1px; }
+  .ico svg { width: 12px; height: 12px; fill: #000; display: none; }
+  li.ok .ico { background: var(--green); border-color: var(--green); }
+  li.ok .ico svg.check { display: block; }
+  li.err .ico { background: var(--red); border-color: var(--red); }
+  li.err .ico svg.x { display: block; }
+  li.run .ico { border-color: var(--green); border-top-color: transparent; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .st .t { font-weight: 600; }
+  .st .m { color: var(--muted); font-size: 12.5px; white-space: pre-wrap; word-break: break-word; user-select: text; }
+  li.err .m { color: var(--red); }
+  li.upd .ico { border-color: #f5c518; background: #f5c518; }
+  li.upd .m { color: #f5c518; }
+  footer .new { color: var(--green); font-weight: 700; margin-left: 6px; }
+  button { font: inherit; font-weight: 700; border: 0; border-radius: 999px; cursor: pointer; padding: 12px 18px; }
+  button:disabled { opacity: .5; cursor: default; }
+  .primary { background: var(--green); color: #000; width: 100%; font-size: 15px; }
+  .primary:not(:disabled):hover { background: #1ed760; }
+  .ghost { background: #2a2a2a; color: #fff; }
+  .ghost:not(:disabled):hover { background: #333; }
+  .row { display: flex; gap: 8px; margin-top: 8px; }
+  .row > * { flex: 1; }
+  .alert { background: #2a1d1f; border: 1px solid #5c2a30; border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; display: none; }
+  .alert.show { display: block; }
+  .alert b { display: block; margin-bottom: 4px; }
+  .alert .row button { padding: 9px 12px; font-size: 13px; }
+  .card { background: var(--card); border-radius: 12px; padding: 14px; margin-top: 14px; }
+  .join { display: flex; gap: 8px; }
+  input { flex: 1; min-width: 0; background: #2a2a2a; border: 1px solid #3e3e3e; color: #fff; border-radius: 8px; padding: 10px 12px; font: inherit; user-select: text; }
+  input:focus { outline: none; border-color: var(--green); }
+  .join .join-btn { width: auto; flex: none; padding: 10px 20px; }
+  .msg { font-size: 12.5px; color: var(--muted); margin-top: 8px; min-height: 18px; }
+  footer { padding: 10px 24px 14px; display: flex; justify-content: space-between; font-size: 12px; color: #6a6a6a; }
+  footer a { color: #8a8a8a; cursor: pointer; text-decoration: underline; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6zm8 0a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM2 19c0-3.3 2.7-6 6-6s6 2.7 6 6v1H2v-1zm13.5 1v-1c0-1.7-.6-3.3-1.6-4.6A6 6 0 0 1 22 19v1h-6.5z"/></svg>
+    Jam para PC
+  </div>
+  <p>Ouça junto com os amigos no Spotify do computador, todo mundo no mesmo segundo da música.</p>
+</header>
+
+<main>
+  <div class="alert" id="alert">
+    <b id="alert-title"></b>
+    <div id="alert-text"></div>
+    <div class="row" id="alert-actions"></div>
+  </div>
+
+  <h2>Instalação</h2>
+  <ol class="steps" id="steps"></ol>
+
+  <button class="primary" id="install">Instalar Jam</button>
+  <div class="row">
+    <button class="ghost" id="repair" title="Use quando a Jam sumir depois de uma atualização do Spotify">Reparar</button>
+    <button class="ghost" id="refresh">Verificar de novo</button>
+  </div>
+
+  <div class="card">
+    <h2>Entrar numa Jam</h2>
+    <div class="join">
+      <input id="code" placeholder="Cole o link do convite ou o código" spellcheck="false">
+      <button class="primary join-btn" id="join">Entrar</button>
+    </div>
+    <div class="msg" id="join-msg"></div>
+  </div>
+</main>
+
+<footer>
+  <span id="ver">Spicetify + extensão Jam</span>
+  <a id="remove">Remover a Jam</a>
+</footer>
+
+<script>
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+  const $ = (id) => document.getElementById(id);
+
+  const STEPS = [
+    ['spotify', 'Spotify'],
+    ['spicetify', 'Spicetify'],
+    ['jam', 'Extensão Jam'],
+    ['config', 'Ativar a extensão'],
+    ['apply', 'Aplicar no Spotify'],
+  ];
+  const ICONS = '<svg class="check" viewBox="0 0 16 16"><path d="M6.2 11.6 2.6 8l1.4-1.4 2.2 2.2 5.8-5.8L13.4 4.4z"/></svg>' +
+    '<svg class="x" viewBox="0 0 16 16"><path d="M4 2.6 8 6.6l4-4L13.4 4l-4 4 4 4-1.4 1.4-4-4-4 4L2.6 12l4-4-4-4z"/></svg>';
+  $('steps').innerHTML = STEPS.map(([id, t]) =>
+    `<li id="s-${id}"><span class="ico">${ICONS}</span><div class="st"><div class="t">${t}</div><div class="m"></div></div></li>`).join('');
+
+  function setStep(id, state, msg) {
+    const li = $('s-' + id);
+    if (!li) return;
+    li.className = state || '';
+    li.querySelector('.m').textContent = msg || '';
+  }
+
+  function alertBox(title, text, actions) {
+    $('alert-title').textContent = title;
+    $('alert-text').textContent = text;
+    $('alert-actions').innerHTML = '';
+    for (const [label, fn] of actions || []) {
+      const b = document.createElement('button');
+      b.className = 'ghost';
+      b.textContent = label;
+      b.onclick = fn;
+      $('alert-actions').appendChild(b);
+    }
+    $('alert').classList.add('show');
+  }
+  const hideAlert = () => $('alert').classList.remove('show');
+  const openLink = (which) => invoke('open_link', { which });
+
+  function explainSpotify(code) {
+    if (code === 'STORE') {
+      alertBox('Você usa o Spotify da Microsoft Store',
+        'A Jam só funciona com a versão do site. Posso trocar para você: removo o da Store e instalo o mais novo do site. Depois é só entrar na sua conta de novo (playlists e curtidas ficam na sua conta).',
+        [['Trocar e instalar', () => run(false, true)], ['Prefiro fazer na mão', () => openLink('store')]]);
+      return 'Versão da Microsoft Store: não funciona com a Jam';
+    }
+    return code;
+  }
+
+  let busy = false;
+  function setBusy(b) {
+    busy = b;
+    for (const id of ['install', 'repair', 'refresh', 'join']) $(id).disabled = b;
+  }
+
+  function newer(a, b) {
+    const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number);
+    for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+    return false;
+  }
+
+  function showVersions(s) {
+    const v = $('ver');
+    v.textContent = `Instalador v${s.installerVersion}` + (s.jamVersion ? ` · Jam v${s.jamVersion}` : '');
+    if (s.latestInstaller && newer(s.latestInstaller, s.installerVersion)) {
+      const a = document.createElement('a');
+      a.className = 'new';
+      a.textContent = `instalador v${s.latestInstaller} disponível`;
+      a.onclick = () => openLink('download');
+      v.appendChild(a);
+    }
+  }
+
+  async function refresh() {
+    hideAlert();
+    const s = await invoke('status');
+    if (s.spotify === 'site') setStep('spotify', s.spotifyReady ? 'ok' : '', s.spotifyReady ? 'Encontrado' : 'Ao instalar, eu abro o Spotify para você entrar na conta');
+    else if (s.spotify === 'store') setStep('spotify', 'err', explainSpotify('STORE'));
+    else setStep('spotify', '', 'Não encontrado: ao instalar, eu baixo e instalo a versão mais nova');
+    setStep('spicetify', s.spicetify ? 'ok' : '', s.spicetify ? 'Versão ' + s.spicetify : 'Ainda não instalado');
+    const jv = s.jamVersion, lv = s.latestVersion;
+    const outdated = s.jamFile && lv && (!jv || newer(lv, jv));
+    setStep('jam', s.jamFile ? (outdated ? 'upd' : 'ok') : '',
+      s.jamFile
+        ? (jv ? `v${jv} instalada` : 'Versão antiga instalada') + (outdated ? ` · v${lv} disponível` : lv ? ' · atualizada' : '')
+        : lv ? `v${lv} disponível` : '');
+    setStep('config', s.jamEnabled ? 'ok' : '', s.jamEnabled ? 'Ativada' : '');
+    const installed = s.spicetify && s.jamFile && s.jamEnabled;
+    setStep('apply', installed ? 'ok' : '', installed ? 'Pronto. Se a Jam sumir depois de uma atualização do Spotify, clique em Reparar' : '');
+    $('install').textContent = !installed ? 'Instalar Jam' : outdated ? `Atualizar para v${lv}` : 'Reinstalar a Jam';
+    showVersions(s);
+    return s;
+  }
+
+  listen('progress', (e) => {
+    const { step, state, msg } = e.payload;
+    setStep(step, state, step === 'spotify' && state === 'err' ? explainSpotify(msg) : msg);
+  });
+
+  async function run(repair, swapStore = false) {
+    if (busy) return;
+    hideAlert();
+    setBusy(true);
+    for (const [id] of STEPS) setStep(id, '', '');
+    try {
+      await invoke('install', { repair, swapStore });
+      alertBox('', '', []);
+      hideAlert();
+      invoke('status').then((s) => { $('install').textContent = 'Reinstalar a Jam'; showVersions(s); });
+      $('join-msg').textContent = 'Pronto! Abra o Spotify e clique no ícone Jam no topo, ou cole um convite aqui.';
+    } catch (err) {
+      // o passo que falhou já mostra a mensagem
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  $('install').onclick = () => run(false);
+  $('repair').onclick = () => run(true);
+  $('refresh').onclick = () => !busy && refresh();
+
+  $('join').onclick = async () => {
+    try {
+      const code = await invoke('join', { input: $('code').value });
+      $('join-msg').textContent = `Abrindo a Jam ${code} no Spotify…`;
+    } catch (err) {
+      $('join-msg').textContent = String(err);
+    }
+  };
+  $('code').addEventListener('keydown', (e) => e.key === 'Enter' && $('join').click());
+
+  $('remove').onclick = async () => {
+    if (busy || !confirm('Remover a extensão Jam do seu Spotify? O Spicetify continua instalado.')) return;
+    setBusy(true);
+    try {
+      await invoke('remove');
+      $('join-msg').textContent = 'Jam removida do Spotify.';
+    } catch (err) {
+      $('join-msg').textContent = 'Erro ao remover: ' + err;
+    } finally {
+      setBusy(false);
+      refresh();
+    }
+  };
+
+  refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "spotify-jam-server",
+  "version": "0.1.0",
+  "description": "Servidor de sincronia da Jam para Spotify Desktop (Spicetify)",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node test/sim.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "knex": "^3.1.0",
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "ws": "^8.18.0"
+  }
+}

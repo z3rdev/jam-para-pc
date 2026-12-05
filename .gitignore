@@ -1,0 +1,26 @@
+# dependências e builds
+node_modules/
+installer/src-tauri/target/
+installer/src-tauri/gen/
+*.tgz
+*.log
+
+# segredos e configuração local (nunca vão para o git)
+.env
+.env.*
+!.env.example
+deploy/deploy.local.ps1
+*.pfx
+*.p12
+*.pem
+*.key
+
+# gerado pelo deploy (extensão, instalador e versions.json copiados para o servidor)
+server/public/
+
+# editores e SO
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+desktop.ini

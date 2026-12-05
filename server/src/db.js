@@ -1,0 +1,122 @@
+// Persistência simples e neutra de engine (MySQL/MariaDB ou PostgreSQL) via knex.
+// O estado em tempo real fica em memória; o banco guarda um snapshot de cada sala
+// (para sobreviver a reinícios) e um histórico das músicas tocadas.
+const knexLib = require('knex');
+
+let knex = null;
+
+async function init() {
+  const client = (process.env.DB_CLIENT || '').trim();
+  if (!client) {
+    console.warn('[db] DB_CLIENT vazio: rodando só em memória (salas somem ao reiniciar).');
+    return false;
+  }
+  const ssl = String(process.env.DB_SSL || 'false') === 'true' ? { rejectUnauthorized: false } : undefined;
+  knex = knexLib({
+    client,
+    connection: {
+      host: process.env.DB_HOST,
+      port: Number(process.env.DB_PORT) || (client === 'pg' ? 5432 : 3306),
+      database: process.env.DB_NAME,
+      user: process.env.DB_USER,
+      password: process.env.DB_PASSWORD,
+      ssl,
+    },
+    pool: { min: 0, max: 5 },
+  });
+
+  if (!(await knex.schema.hasTable('jam_rooms'))) {
+    await knex.schema.createTable('jam_rooms', (t) => {
+      t.string('code', 12).primary();
+      t.string('host_uid', 64).notNullable();
+      t.text('state', 'longtext').notNullable();
+      t.bigInteger('updated_at').notNullable();
+    });
+    console.log('[db] tabela jam_rooms criada');
+  }
+  if (!(await knex.schema.hasTable('jam_plays'))) {
+    await knex.schema.createTable('jam_plays', (t) => {
+      t.increments('id').primary();
+      t.string('room_code', 12).notNullable().index();
+      t.string('uri', 128).notNullable();
+      t.string('name', 512);
+      t.string('artists', 512);
+      t.string('added_by', 128);
+      t.bigInteger('played_at').notNullable();
+    });
+    console.log('[db] tabela jam_plays criada');
+  }
+  if (!(await knex.schema.hasTable('jam_messages'))) {
+    await knex.schema.createTable('jam_messages', (t) => {
+      t.increments('id').primary();
+      t.string('room_code', 12).notNullable().index();
+      t.string('msg_id', 24).notNullable();
+      t.string('uid', 64).notNullable();
+      t.string('name', 64);
+      t.text('text').notNullable();
+      t.bigInteger('created_at').notNullable();
+    });
+    console.log('[db] tabela jam_messages criada');
+  }
+  console.log(`[db] conectado (${client}) em ${process.env.DB_HOST}/${process.env.DB_NAME}`);
+  return true;
+}
+
+async function saveRoom(code, hostUid, state) {
+  if (!knex) return;
+  const row = { code, host_uid: hostUid, state: JSON.stringify(state), updated_at: Date.now() };
+  const exists = await knex('jam_rooms').where({ code }).first('code');
+  if (exists) await knex('jam_rooms').where({ code }).update(row);
+  else await knex('jam_rooms').insert(row);
+}
+
+// Jams salvas voltam sempre; as comuns só se mexeram nas últimas `maxAgeMs`.
+async function loadRooms(maxAgeMs) {
+  if (!knex) return [];
+  const rows = await knex('jam_rooms');
+  const out = [];
+  for (const r of rows) {
+    let state = null;
+    try {
+      state = JSON.parse(r.state);
+    } catch {}
+    const saved = state && state.saved && state.saved.ownerUid;
+    if (saved || Number(r.updated_at) > Date.now() - maxAgeMs) out.push({ code: r.code, hostUid: r.host_uid, state });
+  }
+  return out;
+}
+
+async function saveMessage(code, m) {
+  if (!knex) return;
+  await knex('jam_messages').insert({ room_code: code, msg_id: m.id, uid: m.uid, name: m.name, text: m.text, created_at: m.at });
+}
+
+async function loadMessages(code, limit = 100) {
+  if (!knex) return [];
+  const rows = await knex('jam_messages').where({ room_code: code }).orderBy('id', 'desc').limit(limit);
+  return rows.reverse().map((r) => ({ id: r.msg_id, uid: r.uid, name: r.name, text: r.text, at: Number(r.created_at) }));
+}
+
+async function deleteMessages(code) {
+  if (!knex) return;
+  await knex('jam_messages').where({ room_code: code }).del();
+}
+
+async function deleteRoom(code) {
+  if (!knex) return;
+  await knex('jam_rooms').where({ code }).del();
+}
+
+async function logPlay(code, item) {
+  if (!knex || !item) return;
+  await knex('jam_plays').insert({
+    room_code: code,
+    uri: item.uri,
+    name: (item.name || '').slice(0, 500),
+    artists: (item.artists || '').slice(0, 500),
+    added_by: (item.addedBy || '').slice(0, 120),
+    played_at: Date.now(),
+  });
+}
+
+module.exports = { init, saveRoom, loadRooms, deleteRoom, logPlay, saveMessage, loadMessages, deleteMessages };
