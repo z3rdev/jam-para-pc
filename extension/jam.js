@@ -468,6 +468,8 @@
         if (!msg.user) cfg.token = '';
         if (msg.expired) notify('Jam: sua sessão expirou, entre na conta de novo');
         S.account = msg.user || null;
+        if (msg.user) cfg.uid = msg.user.uid;
+        else computeUid(); // sem conta: volta para o uid da chave do PC
         S.authBusy = false;
         S.authErr = '';
         if (msg.user && S.authMode) {
@@ -1156,7 +1158,7 @@
   #jam-panel.page{position:static;transform:none;width:100%;max-width:640px;margin:0 auto;max-height:none;box-shadow:none;z-index:auto;background:transparent}
   #jam-panel.side [data-a="close"],#jam-panel.page [data-a="close"]{display:none}
   #jam-panel .body{padding:8px 16px 24px;overflow:auto;flex:1}
-  #jam-panel.page .body{padding:0}
+  #jam-panel.page .body{padding:0;overflow-x:hidden}
   #jam-panel h3{font-size:16px;font-weight:700;margin:24px 0 8px}
   #jam-panel p{margin:0}
   #jam-panel .muted{color:var(--jam-muted);font-size:13px}
@@ -1211,7 +1213,9 @@
   #jam-panel .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
   #jam-badge{font-size:12px;color:var(--jam-muted);white-space:nowrap}
   #jam-panel svg.ic{width:14px;height:14px;fill:currentColor;flex:none;pointer-events:none}
-  #jam-panel img.avatar{object-fit:cover;background:#333}
+  #jam-panel img.avatar,#jam-panel .row img.avatar{width:40px;height:40px;border-radius:50%;object-fit:cover;background:#333}
+  #jam-panel .msg .mh img.avatar{width:24px;height:24px}
+  #jam-panel .acct img.avatar{width:48px;height:48px}
   #jam-panel .vf{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--jam-green);color:#000;font-size:10px;font-weight:900;margin-left:5px;vertical-align:1px}
   #jam-panel .acct{display:flex;align-items:center;gap:12px}
   #jam-panel .acct .avatar{width:48px;height:48px;font-size:20px}
