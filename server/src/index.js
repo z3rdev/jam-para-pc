@@ -488,6 +488,13 @@ function handle(ws, msg) {
       return;
     }
 
+    case 'beeps': { // teste de eco: liga/desliga os bipes de teste em todos os PCs da Jam
+      const t = Date.now();
+      if (t - (ctx.lastBeeps || 0) < 1000) return;
+      ctx.lastBeeps = t;
+      return broadcast(room, { t: 'beeps', on: !!msg.on, by: me ? me.name : '' });
+    }
+
     case 'chat': {
       if (!room.can(ctx.uid, 'chat')) return denied(ws, 'O anfitrião desligou o chat para convidados');
       const t = Date.now();

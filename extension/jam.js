@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.19.0
+// VERSION: 1.20.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.19.0';
+  const JAM_VERSION = '1.20.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -515,6 +515,10 @@
       case 'match':
         S.match = msg;
         if (tab === 'match') render();
+        return;
+      case 'beeps':
+        if (msg.on) startBeeps(msg.by);
+        else stopBeeps();
         return;
       case 'lab':
         S.lab = msg;
@@ -1077,6 +1081,66 @@
   try {
     navigator.mediaDevices.addEventListener('devicechange', () => setTimeout(measureOutputLatency, 1000));
   } catch {}
+
+  // ---------------- teste de eco com bipes ----------------
+  // Cada PC toca um bipe curto no começo de cada segundo do relógio do servidor, adiantado pelo ajuste manual,
+  // como a música. O bipe sai pelo mesmo fone/caixa que o Spotify, então tem a mesma demora: quando os bipes
+  // dos PCs viram um só, o ajuste também tira o eco da música. Cada PC tem um som, para saber quem está na frente.
+  const BEEP_VOICES = [
+    { name: 'agudo', hz: 1760 },
+    { name: 'grave', hz: 660 },
+    { name: 'médio', hz: 1100 },
+    { name: 'bem grave', hz: 440 },
+  ];
+  function beepVoice() {
+    const ms = ((S.room && S.room.members) || []).filter((m) => m.online !== false);
+    const i = Math.max(0, ms.findIndex((m) => m.uid === cfg.uid));
+    return BEEP_VOICES[i % BEEP_VOICES.length];
+  }
+  function startBeeps(by) {
+    stopBeeps(true);
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC({ latencyHint: 'interactive' });
+    ctx.resume().catch(() => {});
+    let last = Math.floor(serverNow() / 1000) * 1000;
+    const tick = () => {
+      if (ctx.state !== 'running') return ctx.resume().catch(() => {});
+      const voice = beepVoice();
+      const now = serverNow();
+      // agenda os bipes dos próximos 400 ms (recalcula a cada 100 ms: o ajuste vale na hora)
+      for (let s = last + 1000; s <= now + 400 + cfg.offset; s += 1000) {
+        const when = ctx.currentTime + (s - cfg.offset - now) / 1000;
+        last = s;
+        if (when < ctx.currentTime + 0.005) continue;
+        const o = ctx.createOscillator();
+        const g = ctx.createGain();
+        o.frequency.value = voice.hz;
+        g.gain.setValueAtTime(0, when);
+        g.gain.linearRampToValueAtTime(0.35, when + 0.003);
+        g.gain.exponentialRampToValueAtTime(0.001, when + 0.06);
+        o.connect(g).connect(ctx.destination);
+        o.start(when);
+        o.stop(when + 0.07);
+      }
+    };
+    S.beeps = { ctx, timer: setInterval(tick, 100), stopAt: setTimeout(() => stopBeeps(), 60000) };
+    tick();
+    jlog('bipes de teste', { ligado: true, por: by || null, som: beepVoice().name, ajusteManualMs: cfg.offset });
+    notify(`Jam: bipes de teste ligados${by ? ' por ' + by : ''} (o seu é o ${beepVoice().name})`);
+    render();
+  }
+  function stopBeeps(quiet) {
+    if (!S.beeps) return;
+    clearInterval(S.beeps.timer);
+    clearTimeout(S.beeps.stopAt);
+    S.beeps.ctx.close().catch(() => {});
+    S.beeps = null;
+    if (!quiet) {
+      jlog('bipes de teste', { ligado: false, ajusteManualMs: cfg.offset });
+      render();
+    }
+  }
 
   function labMetrics() {
     const rtts = S.clockSamples.map((x) => x.rtt);
@@ -1843,6 +1907,8 @@
   #jam-panel .row{display:flex;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:6px}
   #jam-panel .row:hover{background:var(--jam-hover)}
   #jam-panel .row img{width:48px;height:48px;border-radius:4px;object-fit:cover;background:#282828;flex:none}
+  #jam-panel .beepbox{display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+  #jam-panel .beepbox .muted{flex:1;min-width:180px}
   #jam-panel .offbtns{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
   #jam-panel .offbtns .b{min-width:52px}
   #jam-panel .row .cov{position:relative;flex:none;width:48px;height:48px}
@@ -2599,6 +2665,10 @@
         <h3>Ouvindo eco com outro PC?</h3>
         <p class="muted small">Cada PC demora um pouco diferente para o som sair na caixa ou no fone (placa de som, driver, Bluetooth), e a Jam não consegue medir isso. Ouça os dois juntos: se o <b>seu</b> som sai <b>atrás</b>, aperte <b>+</b>; se sai na frente, aperte <b>−</b>. Vale na hora e fica salvo neste PC.</p>
         <p class="muted small">Fone ou caixa <b>Bluetooth</b> costuma precisar de <b>150 a 250 ms</b>: comece pelos botões de 100 e 50 e termine com os de 10.</p>
+        <div class="beepbox">
+          <button class="b ${S.beeps ? 'g s' : 's'}" data-a="beeps">${S.beeps ? 'Parar bipes' : 'Testar com bipes'}</button>
+          <span class="muted small">${S.beeps ? `Tocando em todos os PCs da Jam. O seu é o bipe <b>${beepVoice().name}</b>.` : 'Liga um bipe por segundo em <b>todos os PCs</b> da Jam, cada um com um som. Com a música pausada, ajuste até os bipes virarem um só.'}</span>
+        </div>
         <div class="offbtns">
           <button class="b g s" data-a="offadj" data-v="-100">−100</button><button class="b g s" data-a="offadj" data-v="-50">−50</button><button class="b g s" data-a="offadj" data-v="-10">−10</button>
           <button class="b g s" data-a="offadj" data-v="0">Zerar</button>
@@ -2837,6 +2907,8 @@
         return send({ t: 'cmd', op: a });
       case 'playnow':
         return send({ t: 'cmd', op: 'playNow', id });
+      case 'beeps':
+        return send({ t: 'beeps', on: !S.beeps });
       case 'offadj':
         return setManualOffset(Number(el.dataset.v) === 0 ? 0 : cfg.offset + Number(el.dataset.v));
       case 'histplay':

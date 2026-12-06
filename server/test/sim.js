@@ -676,8 +676,17 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert(lab.server && Number.isFinite(lab.server.loopLag));
     assert(!max.msgs.some((m) => m.t === 'lab'), 'conta comum não recebe o Lab');
     assert(!nao.msgs.some((m) => m.t === 'lab'), 'convidado sem conta não recebe o Lab');
+    // teste de eco: quem liga os bipes liga para todos da Jam
+    max.send({ t: 'beeps', on: true });
+    await sleep(150);
+    for (const c of [lia, max, nao]) assert(last(c, 'beeps') && last(c, 'beeps').on === true, 'bipes ligam em todos os PCs');
+    assert.strictEqual(last(lia, 'beeps').by, 'max_comum');
+    max.send({ t: 'beeps', on: false }); // menos de 1 s depois: ignorado
+    await sleep(150);
+    assert.strictEqual(last(lia, 'beeps').on, true, 'limite de 1 comando de bipes por segundo');
     for (const c of [lia, max, nao, zoe]) c.ws.close();
     console.log('Jam Sync Lab: só a conta de desenvolvimento recebe as métricas ok');
+    console.log('bipes de teste para todos ok');
   }
 
   // Jam Match com gêneros e artistas parecidos (Deezer): sem nenhum artista igual não dá mais 0%
