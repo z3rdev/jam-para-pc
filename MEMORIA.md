@@ -94,6 +94,8 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - Conta dev = coluna `jam_users.is_dev` (criada sozinha ao subir). Para ligar: `UPDATE jam_users SET is_dev = true WHERE username_lc = 'fulano';` O servidor relê a cada 1 minuto (`refreshDevs()`), sem deploy, e avisa a conexão com `account {user: {..., dev: true}}`.
 - A cada 2 s o `report` leva `lab {rtt, jitter, offset, precision, seekLat, seeks, remote}` (`labMetrics()`). O servidor limita os números (`cleanLab`), guarda 90 pontos por membro (3 min) e manda `lab {server: {loopLag, conns, rooms, uptime, mem}, members: [{cur, hist}]}` **só** para membros dev online.
 - A aba "Lab" só aparece com `S.account.dev`; gráficos em SVG próprio (`spark()`), sem biblioteca.
+- **Página própria (desde a 1.11.0):** com o custom app, clicar em "Lab" abre `/jam-pc` em modo Lab (`openLab()`, `labView`, elemento `#jam-lab` no lugar do painel; `JamUI.mount` guarda `pageHost` e chama `showPageView()`). Seções: resumo da sala, comparativo (tabela), por pessoa (3 gráficos), servidor (histórico local `S.labSrv`) e "O que significa cada métrica". "Voltar para a Jam" volta ao painel. Sem o custom app, o Lab continua como aba do painel (`labHtml()`).
+- As métricas saem a cada 2 s **sempre** que a pessoa está na Jam (`syncTick()` no laço de 500 ms): antes só saíam com a música tocando neste PC, e o Lab ficava com "—" pausado ou em outro aparelho.
 
 **Permissões específicas:** `duration`, `meta` e `autoplay` exigem `canControl` (silencioso quando recusa). `setDuration` só completa uma duração que falta (1 s a 6 h) e nunca troca uma já conhecida. No cliente, o líder da recomendação (`autoplayLeader()`) é escolhido só entre quem pode controlar.
 
@@ -187,7 +189,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.10.0**, publicada em 05/12/2026 (gêneros e artistas parecidos no Jam Match via Deezer/TheAudioDB/MusicBrainz/ListenBrainz; abas da coluna lateral quebram linha); antes, **1.9.0** (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.11.0** pronta e não publicada (página própria do Jam Sync Lab; métricas também com a música pausada); publicada: **1.10.0**, em 05/12/2026 (gêneros e artistas parecidos no Jam Match via Deezer/TheAudioDB/MusicBrainz/ListenBrainz; abas da coluna lateral quebram linha); antes, **1.9.0** (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 

@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.10.0
+// VERSION: 1.11.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.10.0';
+  const JAM_VERSION = '1.11.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -480,7 +480,10 @@
         return;
       case 'lab':
         S.lab = msg;
+        S.labAt = Date.now();
+        S.labSrv = [...(S.labSrv || []), { loopLag: msg.server && msg.server.loopLag, mem: msg.server && msg.server.mem }].slice(-90);
         if (tab === 'lab') render();
+        renderLab();
         return;
       case 'account':
         if (msg.token) cfg.token = msg.token;
@@ -903,17 +906,25 @@
   setInterval(() => {
     checkDevice();
     watchTimestamps();
-    if (!inJam() || S.remote) return;
-    if (detectUserSeek()) return;
-    if (Date.now() < (S.awaitSeekUntil || 0)) return; // pulo da pessoa enviado: espera a sala responder
+    // A cada 4 ciclos (2 s) vão também as métricas do Jam Sync Lab, mesmo pausado ou em outro aparelho.
+    S.reportTick = ((S.reportTick || 0) + 1) % 4;
+    const labDue = S.reportTick === 0;
+    if (!syncTick(labDue) && labDue && inJam()) send({ t: 'report', drift: S.remote ? null : S.drift, lab: labMetrics() });
+  }, 500);
+  // Um ciclo de correção. Devolve true se mandou o report (com as métricas do Lab, se labDue).
+  function syncTick(labDue) {
+    if (!inJam() || S.remote) return false;
+    if (detectUserSeek()) return false;
+    if (Date.now() < (S.awaitSeekUntil || 0)) return false; // pulo da pessoa enviado: espera a sala responder
     applySync(false);
+    let sent = false;
     if (S.drift != null) {
-      // A cada 4 ciclos (2 s) vão também as métricas do Jam Sync Lab.
-      S.reportTick = ((S.reportTick || 0) + 1) % 4;
-      send(S.reportTick === 0 ? { t: 'report', drift: S.drift, lab: labMetrics() } : { t: 'report', drift: S.drift });
+      send(labDue ? { t: 'report', drift: S.drift, lab: labMetrics() } : { t: 'report', drift: S.drift });
+      sent = true;
     }
     renderSyncBadge();
-  }, 500);
+    return sent;
+  }
 
   // Métricas para o Jam Sync Lab: RTT, jitter (desvio padrão do RTT), precisão do relógio etc.
   function labMetrics() {
@@ -1030,7 +1041,7 @@
     const band = opts.band ? `<rect x="0" y="${Y(Math.min(hi, opts.band)).toFixed(1)}" width="${w}" height="${Math.max(0, Y(Math.max(lo, -opts.band)) - Y(Math.min(hi, opts.band))).toFixed(1)}" fill="#1db95422"/>` : '';
     const zero = opts.zero && lo < 0 && hi > 0 ? `<line x1="0" x2="${w}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="#555" stroke-dasharray="3 3"/>` : '';
     return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${band}${zero}<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>
-      <div class="sax muted small"><span>${Math.round(lo)} ms</span><span>${Math.round(hi)} ms</span></div>`;
+      <div class="sax muted small"><span>${Math.round(lo)}${opts.unit || ' ms'}</span><span>${Math.round(hi)}${opts.unit || ' ms'}</span></div>`;
   }
   function labHtml() {
     const L = S.lab;
@@ -1073,6 +1084,180 @@
         <div><span class="muted small">No ar há</span><b>${sv.uptime != null ? Math.floor(sv.uptime / 3600) + ' h ' + Math.floor((sv.uptime % 3600) / 60) + ' min' : '—'}</b></div>
       </div></div>
       ${cards}`;
+  }
+
+  // ---------------- Página do Jam Sync Lab (/jam-pc em modo Lab, largura total) ----------------
+  const labEl = document.createElement('div');
+  labEl.id = 'jam-lab';
+  let pageHost = null; // elemento da página /jam-pc, quando ela está aberta
+  let labView = false; // a página mostra o Lab no lugar do painel da Jam
+  let labHelp = false; // "O que significa cada métrica" aberto
+  const isDev = () => !!(S.account && S.account.dev);
+
+  function showPageView() {
+    if (!pageHost) return;
+    if (labView && isDev()) {
+      if (panel.parentElement === pageHost) {
+        document.body.appendChild(panel);
+        panel.classList.remove('page', 'open');
+      }
+      if (labEl.parentElement !== pageHost) pageHost.appendChild(labEl);
+      renderLab();
+    } else {
+      labView = false;
+      labEl.remove();
+      if (sideActive) showSide(false);
+      pageHost.appendChild(panel);
+      panel.classList.add('page', 'open');
+      render();
+    }
+  }
+  function openLab() {
+    labView = true;
+    if (pageHost) return showPageView();
+    if (openPage()) return; // a página monta já no modo Lab
+    labView = false; // sem o custom app: o Lab fica numa aba do painel
+    tab = 'lab';
+    render();
+  }
+
+  function renderLab() {
+    if (labEl.isConnected) labEl.innerHTML = labPageHtml();
+  }
+  // Sem mensagem nova por mais de 3 s: atualiza o "sem dados há X s".
+  setInterval(() => {
+    if (labEl.isConnected && Date.now() - (S.labAt || 0) > 3000) renderLab();
+  }, 2000);
+  labEl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-lab]');
+    if (!b) return;
+    if (b.dataset.lab === 'back') {
+      labView = false;
+      showPageView();
+    } else if (b.dataset.lab === 'help') {
+      labHelp = !labHelp;
+      renderLab();
+    }
+  });
+
+  function labPageHtml() {
+    const head = (sub) => `<header class="lab-head">
+        <div><div class="lab-eyebrow">Jam Sync Lab <span class="tag">dev</span></div><h1>Diagnóstico da sincronia</h1><div class="muted">${sub}</div></div>
+        <button class="lab-back" data-lab="back">← Voltar para a Jam</button>
+      </header>`;
+    if (!isDev()) return head('Só contas de desenvolvimento veem o Lab.');
+    if (!inJam()) return head('Entre numa Jam para ver as métricas.');
+    const r = S.room;
+    const roomName = r.saved ? r.saved.name : 'Jam';
+    const L = S.lab;
+    if (!L) return head(`${esc(roomName)} · <b>${esc(r.code)}</b>`) + `<div class="lab-empty">Esperando as primeiras métricas do servidor (chegam a cada 2 s)…</div>`;
+
+    const age = Math.max(0, Math.round((Date.now() - (S.labAt || 0)) / 1000));
+    const live = age <= 6;
+    const sub = `${esc(roomName)} · <b>${esc(r.code)}</b> · <span class="lab-live${live ? ' on' : ''}"></span>${live ? 'ao vivo' : `sem dados há ${age} s`} · últimos 3 minutos, um ponto a cada 2 s`;
+    const f = (x, u = ' ms') => (x == null ? '—' : `${Math.round(x)}${u}`);
+    const avg = (a) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : null);
+    const quality = (p) => (p == null ? ['Sem dados', 'none'] : p >= 90 ? ['Ótima', 'good'] : p >= 70 ? ['Boa', 'ok'] : p >= 40 ? ['Instável', 'warn'] : ['Ruim', 'bad']);
+    const ms = (L.members || []).map((m) => {
+      const hist = m.hist || [];
+      const drifts = hist.map((x) => x.drift).filter((x) => x != null);
+      const inTol = drifts.length ? Math.round((100 * drifts.filter((x) => Math.abs(x) <= 80).length) / drifts.length) : null;
+      const mem = (r.members || []).find((x) => x.uid === m.uid) || {};
+      return { m, c: m.cur || {}, hist, drifts, inTol, absAvg: avg(drifts.map(Math.abs)), q: quality(inTol), av: mem.av, me: m.uid === cfg.uid };
+    });
+    const where = (x) => (x.m.device ? `ouvindo em ${esc(x.m.device)}` : 'neste PC');
+
+    // Resumo da sala
+    const withTol = ms.filter((x) => x.inTol != null);
+    const roomTol = withTol.length ? Math.round(avg(withTol.map((x) => x.inTol))) : null;
+    const worst = ms.filter((x) => x.m.drift != null).sort((a, b) => Math.abs(b.m.drift) - Math.abs(a.m.drift))[0];
+    const rtts = ms.map((x) => x.c.rtt).filter((x) => x != null);
+    const seeks = ms.map((x) => x.c.seeks).filter((x) => x != null);
+    const tile = (label, value, note = '') => `<div class="lab-tile"><span class="muted small">${label}</span><b>${value}</b>${note ? `<span class="muted small">${note}</span>` : ''}</div>`;
+    const summary = `<div class="lab-tiles">
+        ${tile('Pessoas online', ms.length)}
+        ${tile('Sincronia da sala', roomTol == null ? '—' : roomTol + '%', roomTol == null ? 'só com música tocando' : quality(roomTol)[0] + ' · tempo dentro de ±80 ms')}
+        ${tile('Maior erro agora', worst ? `<span style="color:${syncText(worst.m.drift).color}">${syncText(worst.m.drift).txt}</span>` : '—', worst ? esc(worst.m.name) : '')}
+        ${tile('RTT médio', f(avg(rtts)), rtts.length ? `mín ${f(Math.min(...rtts))} · máx ${f(Math.max(...rtts))}` : '')}
+        ${tile('Seeks de correção', seeks.length ? seeks.reduce((a, b) => a + b, 0) : '—', 'soma desde que cada extensão abriu')}
+      </div>`;
+
+    // Comparativo
+    const table = `<div class="lab-table"><table>
+        <thead><tr><th>Pessoa</th><th>Onde</th><th class="num">Erro agora</th><th class="num">Erro médio</th><th class="num">Sincronia</th><th class="num">RTT</th><th class="num">Jitter</th><th class="num">Precisão</th><th class="num">Relógio</th><th class="num">Atraso do seek</th><th class="num">Seeks</th></tr></thead>
+        <tbody>${ms
+          .map(
+            (x) => `<tr>
+          <td><div class="who">${avatar(x.m.name, x.m.uid, x.av)}<span>${esc(x.m.name)}${x.me ? ' <span class="muted small">(você)</span>' : ''}</span></div></td>
+          <td class="muted">${where(x)} · v${esc(x.m.ver || '?')}</td>
+          <td class="num" style="color:${syncText(x.m.drift).color}">${syncText(x.m.drift).txt}</td>
+          <td class="num">${f(x.absAvg)}</td>
+          <td class="num"><span class="lab-q q-${x.q[1]}">${x.inTol == null ? '—' : x.inTol + '%'}</span></td>
+          <td class="num">${f(x.c.rtt)}</td>
+          <td class="num">${f(x.c.jitter)}</td>
+          <td class="num">${x.c.precision == null ? '—' : '±' + f(x.c.precision)}</td>
+          <td class="num">${x.c.offset == null ? '—' : (x.c.offset > 0 ? '+' : '') + Math.round(x.c.offset) + ' ms'}</td>
+          <td class="num">${f(x.c.seekLat)}</td>
+          <td class="num">${x.c.seeks == null ? '—' : x.c.seeks}</td>
+        </tr>`
+          )
+          .join('')}</tbody></table></div>`;
+
+    // Por pessoa
+    const chart = (title, vals, color, opts) => `<div class="lab-chart"><span class="muted small">${title}</span>${spark(vals, color, opts)}</div>`;
+    const cards = ms
+      .map(
+        (x) => `<div class="lab-card">
+        <div class="lab-ch">${avatar(x.m.name, x.m.uid, x.av)}
+          <div class="grow"><b>${esc(x.m.name)}</b>${x.me ? ' <span class="muted small">(você)</span>' : ''}<div class="muted small">${where(x)} · v${esc(x.m.ver || '?')}</div></div>
+          <span class="lab-q q-${x.q[1]}">${x.q[0]}${x.inTol != null ? ' · ' + x.inTol + '%' : ''}</span>
+        </div>
+        <div class="lab-charts">
+          ${chart('Erro de sincronia (faixa verde = ±80 ms)', x.hist.map((h) => h.drift), '#1ed760', { zero: true, band: 80 })}
+          ${chart('Latência até o servidor (RTT)', x.hist.map((h) => h.rtt), '#509bf5', { zero: true })}
+          ${chart('Jitter (variação do RTT)', x.hist.map((h) => h.jitter), '#f573a0', { zero: true })}
+        </div>
+        ${x.drifts.length ? '' : `<p class="muted small" style="margin:10px 0 0">Sem erro de sincronia para medir: ${x.m.device ? 'a pessoa está ouvindo em outro aparelho' : 'a música está pausada ou ainda não começou'}.</p>`}
+      </div>`
+      )
+      .join('');
+
+    // Servidor
+    const sv = L.server || {};
+    const srv = S.labSrv || [];
+    const server = `<div class="lab-tiles">
+        ${tile('Atraso do loop', f(sv.loopLag), 'quanto um timer de 1 s atrasa')}
+        ${tile('Conexões', sv.conns ?? '—')}
+        ${tile('Salas', sv.rooms ?? '—')}
+        ${tile('Memória', sv.mem != null ? sv.mem + ' MB' : '—')}
+        ${tile('No ar há', sv.uptime != null ? Math.floor(sv.uptime / 3600) + ' h ' + Math.floor((sv.uptime % 3600) / 60) + ' min' : '—')}
+      </div>
+      <div class="lab-charts" style="margin-top:12px">
+        ${chart('Atraso do loop do servidor', srv.map((x) => x.loopLag), '#ffa42b', { zero: true })}
+        ${chart('Memória do servidor', srv.map((x) => x.mem), '#b49bc8', { unit: ' MB' })}
+      </div>
+      <p class="muted small" style="margin-top:6px">Histórico do servidor desde que você abriu o Spotify (até 3 minutos).</p>`;
+
+    const help = labHelp
+      ? `<div class="lab-card lab-help"><dl>
+          <dt>Erro de sincronia</dt><dd>Quanto a música neste PC está adiantada (+) ou atrasada (−) em relação à sala. Até ±80 ms ninguém percebe.</dd>
+          <dt>Sincronia (%)</dt><dd>Parte dos últimos 3 minutos em que o erro ficou dentro de ±80 ms. Ótima ≥ 90%, Boa ≥ 70%, Instável ≥ 40%.</dd>
+          <dt>RTT</dt><dd>Tempo de ida e volta de uma mensagem até o servidor.</dd>
+          <dt>Jitter</dt><dd>O quanto o RTT varia (desvio padrão). Jitter alto deixa o relógio menos preciso.</dd>
+          <dt>Precisão do relógio</dt><dd>Incerteza do relógio sincronizado com o servidor (metade do RTT).</dd>
+          <dt>Relógio vs servidor</dt><dd>Diferença entre o relógio do PC e o do servidor. Pode ser grande; o que importa é ser estável.</dd>
+          <dt>Atraso do seek</dt><dd>Quanto o Spotify demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
+          <dt>Seeks de correção</dt><dd>Quantas vezes a extensão pulou a música para acertar a sincronia desde que abriu.</dd>
+          <dt>Atraso do loop</dt><dd>Se o servidor está sobrecarregado: acima de ~50 ms começa a atrapalhar.</dd>
+        </dl></div>`
+      : '';
+
+    return `${head(sub)}
+      <h2>Resumo da sala</h2>${summary}
+      <h2>Comparativo</h2>${table}
+      <h2>Por pessoa</h2>${cards}
+      <h2>Servidor</h2>${server}
+      <button class="lab-help-btn" data-lab="help">${labHelp ? '▾' : '▸'} O que significa cada métrica</button>${help}`;
   }
 
   // ---------------- ações locais viram comandos da sala ----------------
@@ -1416,6 +1601,49 @@
   #jam-panel .kpis div{display:flex;flex-direction:column;gap:2px}
   #jam-panel .kpis b{font-size:15px}
   #jam-panel .lg{margin-top:12px}
+  /* Página do Jam Sync Lab */
+  #jam-lab{color:#fff;max-width:1180px;margin:0 auto;font-size:14px;line-height:1.4}
+  #jam-lab .muted{color:#b3b3b3}
+  #jam-lab .small{font-size:12px}
+  #jam-lab .tag{background:#1ed760;color:#000;border-radius:4px;font-size:11px;font-weight:700;padding:1px 6px;margin-left:6px;vertical-align:middle;text-transform:none;letter-spacing:0}
+  #jam-lab .lab-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:8px}
+  #jam-lab .lab-eyebrow{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#b3b3b3}
+  #jam-lab h1{font-size:32px;font-weight:800;margin:4px 0 6px;letter-spacing:-.01em}
+  #jam-lab h2{font-size:18px;font-weight:700;margin:28px 0 12px}
+  #jam-lab .lab-back{background:transparent;color:#fff;border:1px solid #727272;border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;cursor:pointer}
+  #jam-lab .lab-back:hover{border-color:#fff;transform:scale(1.03)}
+  #jam-lab .lab-live{display:inline-block;width:8px;height:8px;border-radius:50%;background:#777;margin-right:6px;vertical-align:middle}
+  #jam-lab .lab-live.on{background:#1ed760;box-shadow:0 0 0 3px #1ed76033}
+  #jam-lab .lab-tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+  #jam-lab .lab-tile{background:#1f1f1f;border-radius:8px;padding:14px 16px;display:flex;flex-direction:column;gap:2px}
+  #jam-lab .lab-tile b{font-size:24px;font-weight:800;font-variant-numeric:tabular-nums}
+  #jam-lab .lab-table{overflow-x:auto;background:#1f1f1f;border-radius:8px}
+  #jam-lab table{width:100%;border-collapse:collapse;font-size:13px}
+  #jam-lab th{text-align:left;color:#b3b3b3;font-weight:600;padding:10px 12px;border-bottom:1px solid #333;white-space:nowrap}
+  #jam-lab td{padding:8px 12px;border-bottom:1px solid #2a2a2a;white-space:nowrap}
+  #jam-lab tbody tr:last-child td{border-bottom:0}
+  #jam-lab tbody tr:hover td{background:#ffffff08}
+  #jam-lab .num{text-align:right;font-variant-numeric:tabular-nums}
+  #jam-lab .who{display:flex;align-items:center;gap:10px}
+  #jam-lab .avatar{width:32px;height:32px;border-radius:50%;flex:0 0 auto;display:flex;align-items:center;justify-content:center;font-weight:700;color:#000;object-fit:cover}
+  #jam-lab .lab-card{background:#1f1f1f;border-radius:8px;padding:16px;margin-bottom:12px}
+  #jam-lab .lab-ch{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+  #jam-lab .lab-ch .avatar{width:40px;height:40px}
+  #jam-lab .lab-ch .grow{flex:1;min-width:0}
+  #jam-lab .lab-q{display:inline-block;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700;background:#333;color:#b3b3b3}
+  #jam-lab .q-good{background:#1ed76026;color:#1ed760}
+  #jam-lab .q-ok{background:#509bf526;color:#6aaeff}
+  #jam-lab .q-warn{background:#f5c51826;color:#f5c518}
+  #jam-lab .q-bad{background:#e2213426;color:#ff5a6a}
+  #jam-lab .lab-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+  #jam-lab .lab-chart{background:#181818;border-radius:6px;padding:10px 12px}
+  #jam-lab svg.spark{display:block;width:100%;height:110px;margin-top:6px}
+  #jam-lab .sax{display:flex;justify-content:space-between;margin-top:4px}
+  #jam-lab .lab-empty{background:#1f1f1f;border-radius:8px;padding:32px;text-align:center;color:#b3b3b3;margin-top:20px}
+  #jam-lab .lab-help-btn{background:none;border:0;color:#fff;font-size:16px;font-weight:700;padding:0;cursor:pointer;margin:28px 0 12px}
+  #jam-lab .lab-help dl{display:grid;grid-template-columns:190px 1fr;gap:10px 16px;margin:0}
+  #jam-lab .lab-help dt{font-weight:700}
+  #jam-lab .lab-help dd{margin:0;color:#b3b3b3}
   #jam-panel svg.spark{display:block;width:100%;height:56px;background:#1a1a1a;border-radius:6px;margin-top:4px}
   #jam-panel .sax{display:flex;justify-content:space-between;margin-top:2px}
   #jam-panel .autherr{color:#f15e6c;font-size:13px;margin:8px 0 0}
@@ -1621,14 +1849,15 @@
   }
   window.JamUI = {
     mount(el) {
-      if (sideActive) showSide(false);
-      el.appendChild(panel);
-      panel.classList.add('page', 'open');
-      render();
+      pageHost = el;
+      showPageView();
     },
     unmount(el) {
       if (panel.parentElement === el) document.body.appendChild(panel);
       panel.classList.remove('page', 'open');
+      labEl.remove();
+      if (pageHost === el) pageHost = null;
+      labView = false;
     },
   };
 
@@ -2117,6 +2346,7 @@
   panel.addEventListener('click', async (e) => {
     const tabBtn = e.target.closest('#jam-panel [data-tab]');
     if (tabBtn) {
+      if (tabBtn.dataset.tab === 'lab' && hasPage()) return openLab(); // o Lab tem página própria
       tab = tabBtn.dataset.tab;
       return render();
     }
