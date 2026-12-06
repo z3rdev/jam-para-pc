@@ -73,6 +73,15 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - Migração: o uid antigo (`jam-pc:uid`, escolhido pelo PC antes da 1.7.0) vai como `legacyUid`. Na primeira vez, `migrateLegacyOwner()` passa as Jams salvas daquele uid antigo para o uid novo. É "quem chegar primeiro": como o uid antigo aparecia na lista de pessoas, alguém que o tenha visto poderia reivindicar antes do dono. Por isso o deploy do servidor e a atualização do dono devem andar juntos.
 - Extensões 1.6.0 ou anteriores **não entram mais** depois deste servidor: precisam atualizar pelo instalador (que baixa o `jam.js` do servidor).
 
+**Contas (desde a 1.8.0, opcionais)** — `server/src/accounts.js`, `storage.js`:
+- Usuário e senha, sem e-mail (não há recuperação de senha; quem esquecer precisa da ajuda do dono). Usuário: 3 a 20 caracteres `[A-Za-z0-9_.]`, único sem diferenciar maiúsculas; ele **é** o nome mostrado na Jam (fixo, com selo ✓ `verified`).
+- Senha com scrypt (N=16384, sal por conta). Login com usuário inexistente gasta o mesmo tempo (hash falso). Limite de 20 tentativas de entrar/criar conta por IP a cada 15 min (`authByIp`).
+- Sessão: token aleatório guardado na extensão (`jam-pc:token`); no banco fica só o sha256 dele (`jam_sessions`, vale 1 ano). Usuários e sessões ficam **em memória** (carregados ao subir) e cada mudança vai para o banco (`jam_users`, `jam_sessions`). Sem `DB_CLIENT`, contas somem ao reiniciar.
+- Mensagens: `account:me {token}` (a extensão manda ao conectar, **antes** do `join`), `account:register|login {username, password, key}`, `account:logout {key, name}`, `account:avatar {data | remove}`. Resposta: `account {user: {uid, username, av} | null, token?, expired?}`. Erros: `invalid`, `taken`, `badlogin`, `limit`, `account`.
+- Identidade: com sessão válida na conexão (`currentAccount(ws)`), o uid é o da conta (`'a' + aleatório`); sem conta, continua o da chave do PC. Ao entrar na conta, as Jams salvas do uid do PC passam para a conta (`migrateLegacyOwner`). Entrar/sair estando numa Jam troca a identidade sem sair da sala (`rebind()`).
+- Convidado sem conta com o nome de uma conta vira `"<nome> (convidado)"` (`guestName`).
+- Foto: a extensão corta e reduz para 160x160 JPEG; o servidor aceita até 40 KB, confere os bytes (JPG/PNG/WebP), guarda no MinIO (`avatars/<uid>/<v>.<ext>`, bucket `spotify-jam`, credenciais `S3_*` no `server/.env`) e serve em `GET /avatar/<uid>?v=<v>`. Membros levam `av` (versão da foto). Os testes forçam `S3_ENDPOINT=''` para nunca gravar no MinIO de verdade.
+
 **Permissões específicas:** `duration`, `meta` e `autoplay` exigem `canControl` (silencioso quando recusa). `setDuration` só completa uma duração que falta (1 s a 6 h) e nunca troca uma já conhecida. No cliente, o líder da recomendação (`autoplayLeader()`) é escolhido só entre quem pode controlar.
 
 **Limites de criação de salas** (`createRefused()` em `index.js`, ajustáveis por `.env` e pelo objeto `limits` nos testes):
@@ -165,7 +174,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.7.0** (identidade por chave, permissões em duration/meta/autoplay, limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.8.0** (contas opcionais com usuário/senha e foto; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 
@@ -234,6 +243,7 @@ O que funcionou nesta base:
 - **Layout do site no celular:** use flex com `min-height:100dvh`, não grid com `place-items:center`, que estourava a largura.
 - **Nomes grandes na aba Pessoas:** as ações são **ícones** dentro do cartão da pessoa (`.pacts`), não botões com texto. "Remover" e "tornar anfitrião" pedem um segundo clique para confirmar.
 - **Confiar em uid do cliente:** era a falha crítica até a 1.6.0 (qualquer um virava dono de uma Jam salva só mandando o uid dele). Toda mensagem que define identidade usa `uidFromKey(msg.key)`; não volte a ler `msg.uid` para isso. `msg.uid` só aparece como **alvo** (`kick`, `role`, `transfer`).
+- **`render()` restaura o valor dos inputs** depois de redesenhar: campos `type=file` ficam de fora (atribuir valor a eles lança erro).
 - **Heredoc no Bash com `\n` em Python** quebrou edições antes. Para editar código, prefira a ferramenta de edição de arquivo.
 
 ---
@@ -243,4 +253,5 @@ O que funcionou nesta base:
 - Teste real com dois PCs (o dono e o amigo) na 1.6.0.
 - Ajuste manual de atraso por aparelho, caso o celular continue ~1 s fora.
 - Loader de auto-update da extensão (recusado por enquanto).
+- Contas: recuperar senha (hoje só com ajuda do dono), "sair de todos os PCs", trocar nome de usuário.
 - Assinar o EXE: SignPath (grátis para open source, com aprovação) ou Certum (pago).

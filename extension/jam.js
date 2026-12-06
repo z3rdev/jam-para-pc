@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.7.0
+// VERSION: 1.8.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.7.0';
+  const JAM_VERSION = '1.8.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -131,6 +131,13 @@
     set uid(v) {
       LS.set(KEY('me'), v || '');
     },
+    // Sessão da conta (opcional). Vazio = sem conta, a identidade é a chave do PC.
+    get token() {
+      return LS.get(KEY('token')) || '';
+    },
+    set token(v) {
+      LS.set(KEY('token'), v || '');
+    },
     // uid de antes da 1.7.0 (escolhido pelo próprio PC): só serve para o servidor passar as Jams salvas dele para o uid novo.
     get legacyUid() {
       return LS.get(KEY('uid')) || '';
@@ -150,6 +157,10 @@
 
   // ---------------- estado ----------------
   const S = {
+    account: null, // { uid, username, av } quando entrou na conta
+    authMode: null, // null | 'login' | 'register': formulário de conta aberto
+    authBusy: false,
+    authErr: '',
     ws: null,
     connected: false,
     room: null, // snapshot da sala vinda do servidor
@@ -262,6 +273,7 @@
       S.reconnectDelay = 1000;
       S.clockSamples = [];
       burstClockSync();
+      if (cfg.token) send({ t: 'account:me', token: cfg.token }); // antes do join: entra na Jam já com a conta
       if (S.wantRoom) send({ t: 'join', code: S.wantRoom, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
       requestLobby();
       render();
@@ -300,6 +312,7 @@
   }
 
   function myName() {
+    if (S.account) return S.account.username; // conta: nome fixo
     return cfg.name || S.displayName || 'Convidado';
   }
 
@@ -438,12 +451,31 @@
         render();
         return;
       case 'error':
+        if (S.authBusy && ['invalid', 'taken', 'badlogin', 'limit', 'account'].includes(msg.code)) {
+          S.authBusy = false;
+          S.authErr = msg.error;
+          render();
+        }
         notify('Jam: ' + msg.error, true);
         if (msg.code === 'notfound' || msg.code === 'off' || msg.code === 'kicked' || msg.code === 'update' || msg.error === 'Sala não encontrada') {
           S.wantRoom = '';
           cfg.lastRoom = '';
           render();
         }
+        return;
+      case 'account':
+        if (msg.token) cfg.token = msg.token;
+        if (!msg.user) cfg.token = '';
+        if (msg.expired) notify('Jam: sua sessão expirou, entre na conta de novo');
+        S.account = msg.user || null;
+        S.authBusy = false;
+        S.authErr = '';
+        if (msg.user && S.authMode) {
+          notify(`Jam: você entrou como ${msg.user.username}`);
+          S.authMode = null;
+        }
+        requestLobby();
+        render();
         return;
       case 'ack':
         if (msg.op === 'queue:add') notify(msg.added ? `Jam: ${msg.added} música(s) adicionada(s)` : 'Jam: nada adicionado');
@@ -1179,6 +1211,11 @@
   #jam-panel .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
   #jam-badge{font-size:12px;color:var(--jam-muted);white-space:nowrap}
   #jam-panel svg.ic{width:14px;height:14px;fill:currentColor;flex:none;pointer-events:none}
+  #jam-panel img.avatar{object-fit:cover;background:#333}
+  #jam-panel .vf{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--jam-green);color:#000;font-size:10px;font-weight:900;margin-left:5px;vertical-align:1px}
+  #jam-panel .acct{display:flex;align-items:center;gap:12px}
+  #jam-panel .acct .avatar{width:48px;height:48px;font-size:20px}
+  #jam-panel .autherr{color:#f15e6c;font-size:13px;margin:8px 0 0}
   #jam-panel .tag{font-size:11px;font-weight:700;color:#000;background:var(--jam-green);border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}
   #jam-panel details{margin-top:24px}
   #jam-panel summary{cursor:pointer;color:var(--jam-muted);font-size:13px}
@@ -1419,7 +1456,8 @@
       ${acts ? `<div class="acts">${acts}</div>` : ''}</div>`;
   }
   const AVATAR_COLORS = ['#1ed760', '#509bf5', '#f573a0', '#ffc864', '#b49bc8', '#4ccfc0', '#ff6437'];
-  function avatar(name) {
+  function avatar(name, uid, av) {
+    if (uid && av) return `<img class="avatar" alt="" src="${esc(`${httpBase()}/avatar/${encodeURIComponent(uid)}?v=${encodeURIComponent(av)}`)}">`;
     let h = 0;
     for (const ch of String(name || '?')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     return `<div class="avatar" style="background:${AVATAR_COLORS[h % AVATAR_COLORS.length]}">${esc(
@@ -1449,7 +1487,7 @@
   function render() {
     if (!panel.classList.contains('open')) return;
     const keep = {};
-    panel.querySelectorAll('input[id]:not([type=range]):not([type=checkbox])').forEach((i) => (keep[i.id] = i.value));
+    panel.querySelectorAll('input[id]:not([type=range]):not([type=checkbox]):not([type=file])').forEach((i) => (keep[i.id] = i.value));
     const act = document.activeElement;
     const focusId = act && panel.contains(act) && act.id ? act.id : null;
     const sel = focusId && typeof act.selectionStart === 'number' ? [act.selectionStart, act.selectionEnd] : null;
@@ -1519,6 +1557,11 @@
       .join('')}</div>`;
   }
 
+  function chatAvatar(m) {
+    const who = ((S.room && S.room.members) || []).find((x) => x.uid === m.uid);
+    return avatar(m.name, m.uid, who && who.av);
+  }
+  const VF = '<span class="vf" title="Tem conta: nome fixo e único">✓</span>';
   function chatHtml() {
     let last = null;
     const msgs = S.chat
@@ -1531,7 +1574,7 @@
           ? ''
           : me
           ? `<div class="mh"><span class="muted small">${time}</span></div>`
-          : `<div class="mh">${avatar(m.name)}<b>${esc(m.name || 'Alguém')}</b><span class="muted small">${time}</span></div>`;
+          : `<div class="mh">${chatAvatar(m)}<b>${esc(m.name || 'Alguém')}</b><span class="muted small">${time}</span></div>`;
         return `<div class="msg ${me ? 'me' : ''} ${head ? '' : 'cont'}" title="${esc(time)}">${top}<div class="mt">${esc(m.text)}</div></div>`;
       })
       .join('');
@@ -1555,6 +1598,54 @@
     const p = perms();
     const yes = PERM_LIST.filter(([k]) => p[k]).map(([, t]) => t.toLowerCase());
     return yes.length ? `Você pode: ${yes.join(', ')}.` : 'Você pode pausar e ouvir.';
+  }
+
+  // Conta: opcional. Sem conta, tudo funciona como antes (identidade pela chave do PC).
+  function accountHtml() {
+    const a = S.account;
+    if (a) {
+      return `<div class="card"><h3 style="margin:0 0 10px">Sua conta</h3>
+        <div class="acct">${avatar(a.username, a.uid, a.av)}<div class="t"><div class="n"><b>${esc(a.username)}</b>${VF}</div>
+        <div class="muted small">Suas Jams salvas aparecem em qualquer PC em que você entrar.</div></div></div>
+        <input type="file" id="jam-photo" accept="image/png,image/jpeg,image/webp" style="display:none">
+        <div class="actions" style="margin-top:12px"><button class="b g s" data-a="photo">${a.av ? 'Trocar foto' : 'Pôr foto'}</button>${
+          a.av ? '<button class="b g s" data-a="nophoto">Remover foto</button>' : ''
+        }<button class="b g s" data-a="logout">Sair da conta</button></div></div>`;
+    }
+    if (!S.authMode) {
+      return `<div class="card"><h3 style="margin:0 0 4px">Conta</h3>
+        <p class="muted small" style="margin:0 0 10px">Opcional. Com conta, suas Jams salvas vão com você para qualquer PC, e seu nome e sua foto são só seus.</p>
+        <div class="actions"><button class="b s" data-a="authregister">Criar conta</button><button class="b g s" data-a="authlogin">Entrar</button></div></div>`;
+    }
+    const reg = S.authMode === 'register';
+    return `<div class="card"><div class="top"><h3 style="margin:0">${reg ? 'Criar conta' : 'Entrar na conta'}</h3>${ib('authcancel', IC.close, 'Cancelar')}</div>
+      <label class="lbl" for="jam-user">Usuário</label>
+      <input id="jam-user" maxlength="20" autocomplete="username" spellcheck="false" placeholder="${reg ? 'letras, números, ponto ou _' : ''}">
+      <label class="lbl" for="jam-pass">Senha</label>
+      <input id="jam-pass" type="password" maxlength="200" autocomplete="${reg ? 'new-password' : 'current-password'}" placeholder="${reg ? 'pelo menos 8 caracteres' : ''}">
+      ${reg ? '<label class="lbl" for="jam-pass2">Repita a senha</label><input id="jam-pass2" type="password" maxlength="200" autocomplete="new-password">' : ''}
+      ${S.authErr ? `<p class="autherr">${esc(S.authErr)}</p>` : ''}
+      <button class="b w" data-a="authgo" style="margin-top:12px" ${S.authBusy ? 'disabled' : ''}>${S.authBusy ? 'Aguarde…' : reg ? 'Criar conta' : 'Entrar'}</button>
+      ${reg ? '<p class="muted small" style="margin:10px 0 0">Guarde a senha: não há recuperação por e-mail.</p>' : ''}</div>`;
+  }
+
+  // Reduz a foto para 160x160 (corte no centro) e manda em JPEG: o servidor aceita até 40 KB.
+  async function uploadPhoto(file) {
+    try {
+      const bmp = await createImageBitmap(file);
+      const side = Math.min(bmp.width, bmp.height);
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = 160;
+      cv.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side, 0, 0, 160, 160);
+      let data = '';
+      for (const q of [0.85, 0.7, 0.5]) {
+        data = cv.toDataURL('image/jpeg', q).split(',')[1];
+        if (data.length * 0.75 < 38 * 1024) break;
+      }
+      if (!send({ t: 'account:avatar', data })) notify('Jam: sem conexão com o servidor', true);
+    } catch {
+      notify('Jam: não deu para ler essa imagem', true);
+    }
   }
 
   function renderInner() {
@@ -1582,8 +1673,12 @@
           <div class="card">
             <div class="top"><h3 style="margin:0">Ouça junto no PC</h3>${ib('close', IC.close, 'Fechar')}</div>
             <p class="muted" style="margin:4px 0 4px">Todo mundo no mesmo segundo da música, com uma fila que todos podem montar.</p>
-            <label class="lbl" for="jam-name">Seu nome</label>
-            <input id="jam-name" value="${esc(myName())}" maxlength="40">
+            ${
+              S.account
+                ? `<p class="small" style="margin:12px 0 0">Entrando como <b>${esc(S.account.username)}</b>${VF}</p>`
+                : `<label class="lbl" for="jam-name">Seu nome</label>
+            <input id="jam-name" value="${esc(myName())}" maxlength="40">`
+            }
             <button class="b w" data-a="create" style="margin-top:12px">Criar uma Jam</button>
             <div class="or">ou entre com um código</div>
             <div class="field">
@@ -1592,6 +1687,7 @@
             </div>
           </div>
           ${lobbyHtml()}
+          ${accountHtml()}
           ${serverBox}
         </div>`;
       return;
@@ -1674,7 +1770,7 @@
                       : pb('kick', IC.kick, S.confirmKick === m.uid ? 'Clique de novo para remover' : 'Remover da Jam (só volta depois de 10 min)', S.confirmKick === m.uid ? 'confirm danger' : 'danger')
                   }</div>`
                 : '';
-            return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name)}<div class="t"><div class="n">${esc(m.name)}${
+            return `<div class="person" data-uid="${esc(m.uid)}"><div class="row">${avatar(m.name, m.uid, m.av)}<div class="t"><div class="n">${esc(m.name)}${m.verified ? VF : ''}${
               m.uid === cfg.uid ? ' <span class="muted">(você)</span>' : ''
             }${m.uid === r.hostUid ? '<span class="tag">Anfitrião</span>' : co ? '<span class="tag co">Co-anfitrião</span>' : ''}${
               !m.online
@@ -1696,8 +1792,13 @@
         `<p class="muted small" style="margin-top:12px">O número mostra quanto cada PC está adiantado (+) ou atrasado (−). Verde = até 80 ms.</p>`;
     } else {
       content = `
-        <h3>Seu nome</h3>
-        <div class="field"><input id="jam-name" value="${esc(myName())}" maxlength="40"><button class="b g s" data-a="savename">Salvar</button></div>
+        ${
+          S.account
+            ? ''
+            : `<h3>Seu nome</h3>
+        <div class="field"><input id="jam-name" value="${esc(myName())}" maxlength="40"><button class="b g s" data-a="savename">Salvar</button></div>`
+        }
+        <div style="margin-top:12px">${accountHtml()}</div>
         ${
           isHost()
             ? `<h3>O que os convidados podem fazer</h3>
@@ -1794,6 +1895,47 @@
     switch (a) {
       case 'close':
         return panel.classList.remove('open');
+      case 'authlogin':
+      case 'authregister':
+        S.authMode = a === 'authlogin' ? 'login' : 'register';
+        S.authErr = '';
+        render();
+        return setTimeout(() => panel.querySelector('#jam-user') && panel.querySelector('#jam-user').focus(), 0);
+      case 'authcancel':
+        S.authMode = null;
+        S.authErr = '';
+        return render();
+      case 'authgo': {
+        if (S.authBusy) return;
+        const username = val('#jam-user').trim();
+        const password = val('#jam-pass');
+        const reg = S.authMode === 'register';
+        const fail = (t) => ((S.authErr = t), render(), panel.querySelector('#jam-user') && (panel.querySelector('#jam-user').value = username));
+        if (!username || !password) return fail('Preencha usuário e senha.');
+        if (reg && password !== val('#jam-pass2')) return fail('As senhas não são iguais.');
+        if (!S.connected) return fail('Sem conexão com o servidor.');
+        S.authBusy = true;
+        S.authErr = '';
+        // A chave vai junto: o servidor passa as Jams salvas deste PC para a conta.
+        send({ t: reg ? 'account:register' : 'account:login', username, password, key: cfg.key });
+        render();
+        const u = panel.querySelector('#jam-user');
+        if (u) u.value = username;
+        return;
+      }
+      case 'logout':
+        send({ t: 'account:logout', key: cfg.key, name: cfg.name || S.displayName || 'Convidado' });
+        cfg.token = '';
+        S.account = null;
+        notify('Jam: você saiu da conta');
+        return render();
+      case 'photo': {
+        const f = panel.querySelector('#jam-photo');
+        if (f) f.click();
+        return;
+      }
+      case 'nophoto':
+        return send({ t: 'account:avatar', remove: true });
       case 'jump': {
         const c = panel.querySelector('.chat');
         S.chatNew = false;
@@ -1855,7 +1997,7 @@
         S.confirmOff = false;
         return send({ t: 'room:off' });
       case 'create':
-        cfg.name = val('#jam-name').trim();
+        if (!S.account) cfg.name = val('#jam-name').trim();
         if (!S.connected) return notify('Jam: sem conexão com o servidor', true);
         return send({ t: 'create', name: myName() });
       case 'join': {
@@ -1975,7 +2117,7 @@
   // Enter envia: chat, código, link e nome da Jam.
   panel.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey) return;
-    const map = { 'jam-chat': 'chat', 'jam-code': 'join', 'jam-link': 'link', 'jam-savename': 'savejam', 'jam-rename': 'rename' };
+    const map = { 'jam-chat': 'chat', 'jam-code': 'join', 'jam-link': 'link', 'jam-savename': 'savejam', 'jam-rename': 'rename', 'jam-pass': 'authgo', 'jam-pass2': 'authgo' };
     const a = map[e.target.id];
     if (!a) return;
     e.preventDefault();
@@ -1991,6 +2133,7 @@
     }
   });
   panel.addEventListener('change', (e) => {
+    if (e.target.id === 'jam-photo' && e.target.files && e.target.files[0]) uploadPhoto(e.target.files[0]);
     if (e.target.id === 'jam-syncremote') {
       cfg.syncRemote = e.target.checked;
       checkDevice(true);

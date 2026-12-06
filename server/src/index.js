@@ -5,6 +5,8 @@ const { WebSocketServer } = require('ws');
 const db = require('./db');
 const { Room } = require('./room');
 const { uidFromKey, legacyUid } = require('./auth');
+const accounts = require('./accounts');
+const storage = require('./storage');
 const fs = require('fs');
 const path = require('path');
 const { versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
@@ -24,6 +26,8 @@ const rooms = new Map(); // code -> Room
 const persistTimers = new Map();
 const createdGlobal = []; // instantes das últimas criações (todo o servidor)
 const createdByIp = new Map(); // ip -> instantes das criações da última hora
+const AUTH_PER_IP = 20; // tentativas de entrar/criar conta por IP a cada 15 min (contra adivinhar senha)
+const authByIp = new Map(); // ip -> instantes das tentativas
 
 // ---------- helpers ----------
 function makeCode() {
@@ -107,6 +111,7 @@ function createRefused(ip) {
 
 // Antes da 1.7.0 o uid era escolhido pelo cliente. Na primeira vez que o PC entra com chave, as
 // Jams salvas do uid antigo passam para o uid novo (depois disso o uid antigo não serve para nada).
+// Também usada ao entrar numa conta: as Jams salvas do PC (uid da chave) passam para a conta.
 function migrateLegacyOwner(oldUid, uid) {
   if (!oldUid || oldUid === uid) return;
   for (const r of rooms.values()) {
@@ -135,6 +140,33 @@ const server = http.createServer((req, res) => {
     const [file, type] = ASSETS[url];
     res.writeHead(200, { 'content-type': type, 'cache-control': 'public, max-age=604800' });
     return fs.createReadStream(path.join(ASSETS_DIR, file)).pipe(res);
+  }
+  const av = url.match(/^\/avatar\/([A-Za-z0-9_-]{8,40})$/);
+  if (av) {
+    const user = accounts.byUid(av[1]);
+    if (!user || !user.avatar) {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      return res.end('sem foto');
+    }
+    storage
+      .get(user.avatar.key)
+      .then((body) => {
+        if (!body) {
+          res.writeHead(404, { 'content-type': 'text/plain' });
+          return res.end('sem foto');
+        }
+        // A URL leva ?v=<versão da foto>: pode guardar em cache à vontade.
+        res.writeHead(200, { 'content-type': user.avatar.type, 'cache-control': 'public, max-age=604800', 'x-content-type-options': 'nosniff' });
+        if (Buffer.isBuffer(body)) return res.end(body);
+        body.on('error', () => res.destroy());
+        body.pipe(res);
+      })
+      .catch((e) => {
+        console.error('[fotos] leitura', e.message);
+        res.writeHead(502, { 'content-type': 'text/plain' });
+        res.end('erro');
+      });
+    return;
   }
   if (url === '/site.webmanifest') {
     res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'public, max-age=86400' });
@@ -215,9 +247,10 @@ function handle(ws, msg) {
   if (msg.t === 'ping') return send(ws, { t: 'pong', c: msg.c, s: Date.now() });
 
   if (msg.t === 'create' || msg.t === 'join') {
-    // A identidade vem da chave secreta do PC, nunca do uid que o cliente manda.
-    const uid = uidFromKey(msg.key);
-    const name = String(msg.name || 'Convidado').slice(0, 40);
+    // A identidade vem da conta (sessão desta conexão) ou da chave secreta do PC, nunca do uid que o cliente manda.
+    const account = currentAccount(ws);
+    const uid = account ? account.uid : uidFromKey(msg.key);
+    const name = account ? account.username : accounts.guestName(String(msg.name || 'Convidado').slice(0, 40)) || 'Convidado';
     if (!uid) {
       return send(ws, { t: 'error', code: 'update', error: 'Atualize a Jam para PC: abra o instalador e clique em Atualizar.' });
     }
@@ -263,7 +296,18 @@ function handle(ws, msg) {
     }
     const device = typeof msg.device === 'string' ? msg.device.slice(0, 60) : null;
     const ver = typeof msg.ver === 'string' && /^\d+\.\d+\.\d+$/.test(msg.ver) ? msg.ver : null;
-    room.members.set(uid, { uid, name, ws, drift: null, lastSeen: Date.now(), device, synced: !!(device && msg.synced), ver });
+    room.members.set(uid, {
+      uid,
+      name,
+      ws,
+      drift: null,
+      lastSeen: Date.now(),
+      device,
+      synced: !!(device && msg.synced),
+      ver,
+      verified: !!account,
+      av: account && account.avatar ? account.avatar.v : null,
+    });
     room.emptySince = null;
     if (room.saved && room.saved.ownerUid === uid) room.hostUid = uid; // o dono volta a ser o anfitrião
     ctx.uid = uid;
@@ -277,8 +321,9 @@ function handle(ws, msg) {
 
   // Lista de Jams salvas: as do dono (uid) e as que a pessoa guardou (codes).
   if (msg.t === 'lobby') {
-    const uid = uidFromKey(msg.key); // sem chave: só as Jams pelos códigos, nenhuma como "minha"
-    if (uid) migrateLegacyOwner(legacyUid(msg.legacyUid), uid);
+    const account = currentAccount(ws);
+    const uid = account ? account.uid : uidFromKey(msg.key); // sem chave: só as Jams pelos códigos, nenhuma como "minha"
+    if (uid && !account) migrateLegacyOwner(legacyUid(msg.legacyUid), uid);
     const codes = Array.isArray(msg.codes) ? msg.codes.slice(0, 50).map((c) => String(c).toUpperCase()) : [];
     const list = [];
     const missing = [];
@@ -293,6 +338,14 @@ function handle(ws, msg) {
     ctx.watch = new Set(list.map((x) => x.code));
     ctx.watchUid = uid;
     return send(ws, { t: 'lobby', rooms: list, missing });
+  }
+
+  if (typeof msg.t === 'string' && msg.t.startsWith('account:')) {
+    handleAccount(ws, msg).catch((e) => {
+      console.error('[contas]', e);
+      send(ws, { t: 'error', code: 'account', error: 'Não deu para concluir agora. Tente de novo.' });
+    });
+    return;
   }
 
   const room = ctx.room;
@@ -450,6 +503,101 @@ function handle(ws, msg) {
   }
 }
 
+// ---------- contas ----------
+// A conta vale enquanto a sessão existir: sair em outro lugar (logout) derruba aqui também.
+function currentAccount(ws) {
+  const c = ws.ctx;
+  if (!c.token) return null;
+  const u = accounts.userFromToken(c.token);
+  if (!u) c.token = null;
+  return u;
+}
+
+function authRefused(ip) {
+  const t = Date.now();
+  const list = (authByIp.get(ip) || []).filter((x) => t - x < 15 * 60 * 1000);
+  authByIp.set(ip, list);
+  if (list.length >= AUTH_PER_IP) return true;
+  list.push(t);
+  return false;
+}
+
+async function handleAccount(ws, msg) {
+  const ctx = ws.ctx;
+  const reply = (user, token) => send(ws, { t: 'account', user: accounts.publicUser(user), ...(token ? { token } : {}) });
+  switch (msg.t) {
+    case 'account:me': {
+      // Ao conectar, a extensão manda o token guardado: se ainda vale, esta conexão fica na conta.
+      const u = accounts.userFromToken(msg.token);
+      ctx.token = u ? msg.token : null;
+      return send(ws, { t: 'account', user: accounts.publicUser(u), ...(u ? {} : { expired: !!msg.token }) });
+    }
+    case 'account:register':
+    case 'account:login': {
+      if (authRefused(ctx.ip)) return send(ws, { t: 'error', code: 'limit', error: 'Tentativas demais. Espere 15 minutos e tente de novo.' });
+      const r = msg.t === 'account:register' ? await accounts.register(msg.username, msg.password) : await accounts.login(msg.username, msg.password);
+      if (r.error) return send(ws, { t: 'error', code: r.code, error: r.error });
+      ctx.token = r.token;
+      // As Jams salvas deste PC passam para a conta (o PC prova que é ele com a chave).
+      const deviceUid = uidFromKey(msg.key);
+      if (deviceUid) migrateLegacyOwner(deviceUid, r.user.uid);
+      reply(r.user, r.token);
+      return rebind(ws, r.user.uid, r.user);
+    }
+    case 'account:logout': {
+      if (ctx.token) await accounts.logout(ctx.token);
+      ctx.token = null;
+      reply(null);
+      const deviceUid = uidFromKey(msg.key);
+      if (deviceUid) rebind(ws, deviceUid, null, msg.name);
+      return;
+    }
+    case 'account:avatar': {
+      const u = currentAccount(ws);
+      if (!u) return send(ws, { t: 'error', code: 'account', error: 'Entre na sua conta para trocar a foto.' });
+      const t = Date.now();
+      if (t - (ctx.lastAvatar || 0) < 3000) return send(ws, { t: 'error', code: 'limit', error: 'Espere um pouco antes de trocar a foto de novo.' });
+      ctx.lastAvatar = t;
+      const r = await accounts.setAvatar(u, msg.remove ? null : msg.data);
+      if (r.error) return send(ws, { t: 'error', code: r.code, error: r.error });
+      reply(u);
+      for (const room of rooms.values()) {
+        const m = room.members.get(u.uid);
+        if (m) {
+          m.av = u.avatar ? u.avatar.v : null;
+          room.changed();
+        }
+      }
+      return;
+    }
+  }
+}
+
+// Entrou ou saiu da conta estando numa Jam: a mesma pessoa continua na sala com a identidade nova.
+function rebind(ws, newUid, account, guestName) {
+  const ctx = ws.ctx;
+  const room = ctx.room;
+  if (!room) return;
+  const old = room.members.get(ctx.uid);
+  if (!old || old.ws !== ws) return;
+  const other = room.members.get(newUid);
+  if (other && other.ws && other.ws !== ws) {
+    send(other.ws, { t: 'kicked', reason: 'Você entrou nesta Jam em outro lugar' });
+    other.ws.ctx.room = null;
+    other.ws.close();
+  }
+  room.members.delete(ctx.uid);
+  const name = account ? account.username : accounts.guestName(String(guestName || old.name || 'Convidado').slice(0, 40)) || 'Convidado';
+  room.members.set(newUid, { ...old, uid: newUid, name, verified: !!account, av: account && account.avatar ? account.avatar.v : null });
+  if (room.hostUid === ctx.uid) room.hostUid = newUid;
+  if (room.cohosts.includes(ctx.uid)) room.cohosts = room.cohosts.map((u) => (u === ctx.uid ? newUid : u));
+  if (room.saved && room.saved.ownerUid === newUid) room.hostUid = newUid;
+  ctx.uid = newUid;
+  send(ws, { t: 'joined', code: room.code, you: newUid });
+  room.changed();
+  notifyWatchers(room);
+}
+
 function denied(ws, text) {
   send(ws, { t: 'error', error: text || 'Só o anfitrião pode controlar esta Jam' });
 }
@@ -513,6 +661,7 @@ setInterval(() => {
   }
   const t = Date.now();
   for (const [ip, list] of createdByIp) if (!list.some((x) => t - x < 60 * 60 * 1000)) createdByIp.delete(ip);
+  for (const [ip, list] of authByIp) if (!list.some((x) => t - x < 15 * 60 * 1000)) authByIp.delete(ip);
 }, 15000);
 
 setInterval(() => {
@@ -551,13 +700,24 @@ setInterval(() => {
     // atualização leve da sincronia de cada membro
     broadcast(room, {
       t: 'members',
-      members: [...room.members.values()].map((m) => ({ uid: m.uid, name: m.name, drift: m.drift, online: !!m.ws, device: m.device || null, synced: !!m.synced, ver: m.ver || null })),
+      members: [...room.members.values()].map((m) => ({
+        uid: m.uid,
+        name: m.name,
+        drift: m.drift,
+        online: !!m.ws,
+        device: m.device || null,
+        synced: !!m.synced,
+        ver: m.ver || null,
+        verified: !!m.verified,
+        av: m.av || null,
+      })),
     });
   }
 }, 2000);
 
 // ---------- start ----------
 (async () => {
+  storage.init();
   try {
     const ok = await db.init();
     if (ok) {
@@ -569,6 +729,7 @@ setInterval(() => {
         rooms.set(room.code, room);
       }
       if (rooms.size) console.log(`[db] ${rooms.size} sala(s) restaurada(s)`);
+      await accounts.init();
     }
   } catch (e) {
     console.error('[db] falha ao conectar, seguindo só em memória:', e.message);
@@ -576,4 +737,4 @@ setInterval(() => {
   server.listen(PORT, HOST, () => console.log(`Jam server ouvindo em ${HOST || ''}:${PORT}`));
 })();
 
-module.exports = { server, rooms, limits, createdByIp };
+module.exports = { server, rooms, limits, createdByIp, authByIp };

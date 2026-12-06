@@ -2,13 +2,14 @@
 // Sobe o servidor em memória, cria uma sala, entra com outro cliente com relógio "errado",
 // e verifica relógio sincronizado, fila, permissões e troca automática de faixa.
 process.env.DB_CLIENT = '';
+process.env.S3_ENDPOINT = ''; // fotos em memória: o teste nunca grava no MinIO de verdade
 process.env.PORT = process.env.PORT || '18787';
 process.env.TRACK_START_LEAD_MS = '300';
 
 const assert = require('assert');
 const WebSocket = require('ws');
 const crypto = require('crypto');
-const { server, rooms, limits, createdByIp } = require('../src/index');
+const { server, rooms, limits, createdByIp, authByIp } = require('../src/index');
 const { uidFromKey } = require('../src/auth');
 const { Room } = require('../src/room');
 
@@ -439,6 +440,114 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     Object.assign(limits, saved);
     ze.ws.close();
     console.log('limite de criação de salas (total e por IP) ok');
+  }
+
+  // contas: criar, entrar em outro PC, nome único, foto, sair
+  {
+    authByIp.clear();
+    const last = (c, t) => c.msgs.filter((m) => m.t === t).pop();
+    const pc1 = client('Pc1');
+    const pc2 = client('Pc2');
+    const intruso = client('Intruso');
+    await Promise.all([pc1.ready, pc2.ready, intruso.ready]);
+    // entra numa Jam como convidado e salva; depois cria a conta: a Jam salva vai para a conta
+    pc1.send({ t: 'create', name: 'jota' });
+    await sleep(80);
+    const jc = pc1.state.code;
+    pc1.send({ t: 'room:save', name: 'Jam do Jota' });
+    await sleep(50);
+    assert.strictEqual(pc1.state.saved.ownerUid, pc1.uid);
+    pc1.send({ t: 'account:register', username: 'jo', password: '12345678', key: pc1.key });
+    await sleep(50);
+    assert.strictEqual(last(pc1, 'error').code, 'invalid', 'usuário curto demais');
+    pc1.send({ t: 'account:register', username: 'Jota', password: '123', key: pc1.key });
+    await sleep(50);
+    assert.strictEqual(last(pc1, 'error').code, 'invalid', 'senha curta demais');
+    pc1.send({ t: 'account:register', username: 'Jota', password: 'senha-forte-1', key: pc1.key });
+    await sleep(300);
+    const acc = last(pc1, 'account');
+    assert(acc && acc.user && acc.user.username === 'Jota' && acc.token, 'conta criada com token');
+    const accUid = acc.user.uid;
+    assert(/^a/.test(accUid) && accUid !== pc1.uid);
+    assert.strictEqual(pc1.state.saved.ownerUid, accUid, 'a Jam salva do PC passou para a conta');
+    const meM = pc1.state.members.find((m) => m.uid === accUid);
+    assert(meM && meM.verified && meM.name === 'Jota', 'continua na Jam, agora com a conta');
+    assert(!pc1.state.members.some((m) => m.uid === pc1.uid), 'o uid do PC sumiu da Jam');
+    assert.strictEqual(pc1.state.hostUid, accUid, 'continua anfitrião');
+    // nome já usado
+    intruso.send({ t: 'account:register', username: 'jota', password: 'outra-senha-1' });
+    await sleep(300);
+    assert.strictEqual(last(intruso, 'error').code, 'taken', 'nome único (sem diferenciar maiúsculas)');
+    // convidado sem conta com o nome da conta
+    intruso.send({ t: 'join', code: jc, name: 'JOTA' });
+    await sleep(80);
+    const fake = pc1.state.members.find((m) => m.uid === intruso.uid);
+    assert.strictEqual(fake.name, 'JOTA (convidado)', 'ninguém usa o nome de uma conta');
+    assert(!fake.verified);
+    // senha errada
+    intruso.send({ t: 'account:login', username: 'Jota', password: 'chute-errado' });
+    await sleep(300);
+    assert.strictEqual(last(intruso, 'error').code, 'badlogin');
+    intruso.send({ t: 'account:me', token: 'token-inventado-0000000000000' });
+    await sleep(50);
+    assert.strictEqual(last(intruso, 'account').user, null, 'token inventado não vale');
+    // outro PC: mesma conta, mesmas Jams salvas
+    pc2.send({ t: 'account:login', username: 'JOTA', password: 'senha-forte-1', key: pc2.key });
+    await sleep(300);
+    const acc2 = last(pc2, 'account');
+    assert.strictEqual(acc2.user.uid, accUid, 'mesma conta no outro PC');
+    pc2.send({ t: 'lobby', codes: [] });
+    await sleep(50);
+    const l2 = last(pc2, 'lobby');
+    assert(l2.rooms.some((r) => r.code === jc && r.mine), 'a Jam salva aparece como minha no outro PC');
+    // reconectar com o token guardado
+    const pc3 = client('Pc3');
+    await pc3.ready;
+    pc3.send({ t: 'account:me', token: acc.token });
+    pc3.send({ t: 'lobby', codes: [] });
+    await sleep(80);
+    assert.strictEqual(last(pc3, 'account').user.uid, accUid, 'token guardado volta para a conta');
+    assert(last(pc3, 'lobby').rooms.some((r) => r.code === jc && r.mine));
+    // foto de perfil
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(500)]);
+    intruso.send({ t: 'account:avatar', data: jpg.toString('base64') });
+    await sleep(50);
+    assert.strictEqual(last(intruso, 'error').code, 'account', 'sem conta não tem foto');
+    pc1.send({ t: 'account:avatar', data: Buffer.from('<svg onload=alert(1)>').toString('base64') });
+    await sleep(80);
+    assert.strictEqual(last(pc1, 'error').code, 'invalid', 'só JPG, PNG ou WebP');
+    await sleep(3000); // intervalo mínimo entre trocas de foto
+    pc1.send({ t: 'account:avatar', data: jpg.toString('base64') });
+    await sleep(150);
+    const av = last(pc1, 'account').user.av;
+    assert(av, 'foto salva');
+    assert.strictEqual(pc1.state.members.find((m) => m.uid === accUid).av, av, 'a Jam vê a foto nova');
+    const got = await new Promise((resolve) => {
+      require('http').get(`http://localhost:${process.env.PORT}/avatar/${accUid}?v=${av}`, (res) => {
+        const chunks = [];
+        res.on('data', (d) => chunks.push(d));
+        res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], body: Buffer.concat(chunks) }));
+      });
+    });
+    assert.strictEqual(got.status, 200);
+    assert.strictEqual(got.type, 'image/jpeg');
+    assert(got.body.equals(jpg), 'GET /avatar devolve a foto');
+    // sair: volta a ser o PC, a Jam salva fica com a conta
+    pc1.send({ t: 'account:logout', key: pc1.key, name: 'jota' });
+    await sleep(80);
+    assert.strictEqual(last(pc1, 'account').user, null);
+    assert(pc1.state.members.some((m) => m.uid === pc1.uid && !m.verified && m.name === 'jota (convidado)'), 'volta como convidado do PC');
+    assert.strictEqual(pc1.state.saved.ownerUid, accUid, 'a Jam salva continua da conta');
+    pc3.send({ t: 'account:me', token: acc.token });
+    await sleep(50);
+    assert.strictEqual(last(pc3, 'account').user, null, 'o token de quem saiu não vale mais');
+    // muitas tentativas de senha: bloqueia o IP por um tempo
+    for (let i = 0; i < 25; i++) intruso.send({ t: 'account:login', username: 'Jota', password: 'chute' + i });
+    await sleep(1500);
+    assert(intruso.msgs.some((m) => m.t === 'error' && m.code === 'limit'), 'tentativas demais por IP são recusadas');
+    authByIp.clear();
+    for (const c of [pc1, pc2, pc3, intruso]) c.ws.close();
+    console.log('contas: criar, nome único, outro PC, token, foto, sair e limite de tentativas ok');
   }
 
   console.log('\nOK: todos os testes passaram');

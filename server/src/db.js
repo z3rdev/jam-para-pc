@@ -58,6 +58,25 @@ async function init() {
     });
     console.log('[db] tabela jam_messages criada');
   }
+  if (!(await knex.schema.hasTable('jam_users'))) {
+    await knex.schema.createTable('jam_users', (t) => {
+      t.string('uid', 32).primary();
+      t.string('username', 32).notNullable();
+      t.string('username_lc', 32).notNullable().unique();
+      t.string('pass_hash', 255).notNullable();
+      t.text('avatar'); // JSON { key, type, v } ou null
+      t.bigInteger('created_at').notNullable();
+    });
+    console.log('[db] tabela jam_users criada');
+  }
+  if (!(await knex.schema.hasTable('jam_sessions'))) {
+    await knex.schema.createTable('jam_sessions', (t) => {
+      t.string('token_hash', 64).primary(); // sha256 do token: o token em si nunca fica no banco
+      t.string('user_uid', 32).notNullable().index();
+      t.bigInteger('created_at').notNullable();
+    });
+    console.log('[db] tabela jam_sessions criada');
+  }
   console.log(`[db] conectado (${client}) em ${process.env.DB_HOST}/${process.env.DB_NAME}`);
   return true;
 }
@@ -119,4 +138,66 @@ async function logPlay(code, item) {
   });
 }
 
-module.exports = { init, saveRoom, loadRooms, deleteRoom, logPlay, saveMessage, loadMessages, deleteMessages };
+// ---------- contas ----------
+async function loadUsers() {
+  if (!knex) return [];
+  const rows = await knex('jam_users');
+  return rows.map((r) => {
+    let avatar = null;
+    try {
+      avatar = r.avatar ? JSON.parse(r.avatar) : null;
+    } catch {}
+    return { uid: r.uid, username: r.username, passHash: r.pass_hash, avatar, createdAt: Number(r.created_at) };
+  });
+}
+
+async function insertUser(u) {
+  if (!knex) return;
+  await knex('jam_users').insert({
+    uid: u.uid,
+    username: u.username,
+    username_lc: u.username.toLowerCase(),
+    pass_hash: u.passHash,
+    avatar: u.avatar ? JSON.stringify(u.avatar) : null,
+    created_at: u.createdAt,
+  });
+}
+
+async function updateUserAvatar(uid, avatar) {
+  if (!knex) return;
+  await knex('jam_users').where({ uid }).update({ avatar: avatar ? JSON.stringify(avatar) : null });
+}
+
+async function loadSessions(maxAgeMs) {
+  if (!knex) return [];
+  await knex('jam_sessions').where('created_at', '<', Date.now() - maxAgeMs).del();
+  const rows = await knex('jam_sessions');
+  return rows.map((r) => ({ tokenHash: r.token_hash, userUid: r.user_uid, createdAt: Number(r.created_at) }));
+}
+
+async function insertSession(s) {
+  if (!knex) return;
+  await knex('jam_sessions').insert({ token_hash: s.tokenHash, user_uid: s.userUid, created_at: s.createdAt });
+}
+
+async function deleteSession(tokenHash) {
+  if (!knex) return;
+  await knex('jam_sessions').where({ token_hash: tokenHash }).del();
+}
+
+module.exports = {
+  init,
+  saveRoom,
+  loadRooms,
+  deleteRoom,
+  logPlay,
+  saveMessage,
+  loadMessages,
+  deleteMessages,
+  loadUsers,
+  insertUser,
+  updateUserAvatar,
+  loadSessions,
+  insertSession,
+  deleteSession,
+};

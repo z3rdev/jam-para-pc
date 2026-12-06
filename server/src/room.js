@@ -95,6 +95,8 @@ class Room {
         device: m.device || null,
         synced: !!m.synced,
         ver: m.ver || null,
+        verified: !!m.verified, // tem conta: nome fixo e único
+        av: m.av || null, // versão da foto de perfil (GET /avatar/<uid>?v=)
       })),
       playback: this.playback,
       queue: this.queue,
