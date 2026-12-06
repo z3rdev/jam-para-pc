@@ -186,7 +186,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.9.0** (Jam Match e Jam Sync Lab; a 1.8.0, ainda não publicada, trouxe contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.9.0**, publicada em 05/12/2026 (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 
