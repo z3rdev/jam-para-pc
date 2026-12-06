@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.16.0
+// VERSION: 1.17.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.16.0';
+  const JAM_VERSION = '1.17.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1152,6 +1152,38 @@
     return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${band}${zero}<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>
       <div class="sax muted small"><span>${Math.round(lo)}${opts.unit || ' ms'}</span><span>${Math.round(hi)}${opts.unit || ' ms'}</span></div>`;
   }
+  // Várias pessoas no mesmo gráfico: escala comum e o ponto mais recente de todas alinhado à direita.
+  function multiSpark(series, opts = {}) {
+    const w = 280;
+    const h = 56;
+    const all = series.map((x) => x.vals.map((y) => (y == null ? null : +y)));
+    const len = Math.max(0, ...all.map((v) => v.length));
+    const nums = all.flat().filter((x) => x != null);
+    if (len < 2 || nums.length < 2) return `<div class="muted small" style="height:${h}px;display:flex;align-items:center">Coletando…</div>`;
+    let lo = Math.min(...nums, opts.zero ? 0 : Infinity);
+    let hi = Math.max(...nums, opts.zero ? 0 : -Infinity);
+    if (hi - lo < 1) hi = lo + 1;
+    const X = (i) => (i / (len - 1)) * w;
+    const Y = (x) => h - 4 - ((x - lo) / (hi - lo)) * (h - 8);
+    const paths = all
+      .map((v, k) => {
+        const off = len - v.length;
+        let d = '';
+        v.forEach((x, i) => {
+          if (x == null) return;
+          d += `${d && v[i - 1] != null ? 'L' : 'M'}${X(i + off).toFixed(1)},${Y(x).toFixed(1)}`;
+        });
+        return d ? `<path d="${d}" fill="none" stroke="${series[k].color}" stroke-width="1.8" stroke-opacity=".95" vector-effect="non-scaling-stroke"/>` : '';
+      })
+      .join('');
+    const band = opts.band ? `<rect x="0" y="${Y(Math.min(hi, opts.band)).toFixed(1)}" width="${w}" height="${Math.max(0, Y(Math.max(lo, -opts.band)) - Y(Math.min(hi, opts.band))).toFixed(1)}" fill="#1db95418"/>` : '';
+    const zero = opts.zero && lo < 0 && hi > 0 ? `<line x1="0" x2="${w}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="#555" stroke-dasharray="3 3"/>` : '';
+    return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${band}${zero}${paths}</svg>
+      <div class="sax muted small"><span>${Math.round(lo)}${opts.unit || ' ms'}</span><span>${Math.round(hi)}${opts.unit || ' ms'}</span></div>`;
+  }
+  // Uma cor fixa por pessoa (pela ordem na Jam) na visão "Juntos".
+  const LAB_COLORS = ['#1ed760', '#509bf5', '#f573a0', '#ffa42b', '#b49bc8', '#4dd0e1', '#ffd54f', '#ff6e6e'];
+
   function labHtml() {
     const L = S.lab;
     if (!L) return `<h3>Jam Sync Lab</h3><p class="muted">Esperando as primeiras métricas do servidor (chegam a cada 2 s)…</p>`;
@@ -1201,6 +1233,7 @@
   let pageHost = null; // elemento da página /jam-pc, quando ela está aberta
   let labView = false; // a página mostra o Lab no lugar do painel da Jam
   let labHelp = false; // "O que significa cada métrica" aberto
+  let labMerged = localStorage.getItem('jam-pc:labMerged') === '1'; // "Por pessoa": Separado ou Juntos
   const isDev = () => !!(S.account && S.account.dev);
 
   function showPageView() {
@@ -1247,6 +1280,10 @@
       downloadLog();
     } else if (b.dataset.lab === 'help') {
       labHelp = !labHelp;
+      renderLab();
+    } else if (b.dataset.lab === 'split' || b.dataset.lab === 'merge') {
+      labMerged = b.dataset.lab === 'merge';
+      localStorage.setItem('jam-pc:labMerged', labMerged ? '1' : '0');
       renderLab();
     }
   });
@@ -1390,6 +1427,21 @@
       )
       .join('');
 
+    // Por pessoa, juntos: um gráfico por métrica com uma linha (e uma cor) por pessoa.
+    const col = (i) => LAB_COLORS[i % LAB_COLORS.length];
+    const legend = `<div class="lab-legend">${ms
+      .map((x, i) => `<span class="lab-key"><i style="background:${col(i)}"></i>${esc(x.m.name)}${x.me ? ' <span class="muted">(você)</span>' : ''}<span class="lab-q q-${x.q[1]}">${x.inTol == null ? '—' : x.inTol + '%'}</span></span>`)
+      .join('')}</div>`;
+    const mchart = (title, key, opts) => `<div class="lab-chart"><span class="muted small">${title}</span>${multiSpark(ms.map((x, i) => ({ vals: x.hist.map((h) => h[key]), color: col(i) })), opts)}</div>`;
+    const merged = `<div class="lab-card">${legend}
+        <div class="lab-charts">
+          ${mchart('Erro de sincronia (faixa verde = ±80 ms)', 'drift', { zero: true, band: 80 })}
+          ${mchart('Latência até o servidor (RTT)', 'rtt', { zero: true })}
+          ${mchart('Jitter (variação do RTT)', 'jitter', { zero: true })}
+        </div>
+      </div>`;
+    const viewBtns = `<div class="lab-seg"><button data-lab="split" class="${labMerged ? '' : 'on'}">Separado</button><button data-lab="merge" class="${labMerged ? 'on' : ''}">Juntos</button></div>`;
+
     // Servidor
     const sv = L.server || {};
     const srv = S.labSrv || [];
@@ -1424,7 +1476,7 @@
     return `${head(sub)}
       <h2>Resumo da sala</h2>${summary}
       <h2>Comparativo</h2>${table}
-      <h2>Por pessoa</h2>${cards}
+      <div class="lab-h2row"><h2>Por pessoa</h2>${ms.length > 1 ? viewBtns : ''}</div>${labMerged && ms.length > 1 ? merged : cards}
       <h2>Servidor</h2>${server}
       <button class="lab-help-btn" data-lab="help">${labHelp ? '▾' : '▸'} O que significa cada métrica</button>${help}`;
   }
@@ -1817,6 +1869,16 @@
   #jam-lab .q-ok{background:#509bf526;color:#6aaeff}
   #jam-lab .q-warn{background:#f5c51826;color:#f5c518}
   #jam-lab .q-bad{background:#e2213426;color:#ff5a6a}
+  #jam-lab .lab-h2row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:28px 0 12px}
+  #jam-lab .lab-h2row h2{margin:0}
+  #jam-lab .lab-seg{display:inline-flex;background:#2a2a2a;border-radius:999px;padding:3px}
+  #jam-lab .lab-seg button{background:none;border:0;color:#b3b3b3;font-weight:700;font-size:13px;padding:6px 14px;border-radius:999px;cursor:pointer}
+  #jam-lab .lab-seg button:hover{color:#fff}
+  #jam-lab .lab-seg button.on{background:#fff;color:#000}
+  #jam-lab .lab-legend{display:flex;flex-wrap:wrap;gap:8px 18px;margin-bottom:14px}
+  #jam-lab .lab-key{display:inline-flex;align-items:center;gap:8px;font-weight:700;font-size:14px}
+  #jam-lab .lab-key i{width:14px;height:4px;border-radius:2px;display:inline-block}
+  #jam-lab .lab-key .lab-q{font-size:11px;padding:2px 8px}
   #jam-lab .lab-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
   #jam-lab .lab-chart{background:#181818;border-radius:6px;padding:10px 12px}
   #jam-lab svg.spark{display:block;width:100%;height:110px;margin-top:6px}
