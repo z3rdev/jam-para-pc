@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.14.0
+// VERSION: 1.15.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.14.0';
+  const JAM_VERSION = '1.15.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1033,7 +1033,7 @@
     const rtts = S.clockSamples.map((x) => x.rtt);
     const avg = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : 0;
     const jitter = rtts.length > 1 ? Math.sqrt(rtts.reduce((a, b) => a + (b - avg) * (b - avg), 0) / rtts.length) : 0;
-    return { rtt: S.rtt, jitter, offset: S.clockOffset, precision: S.rtt / 2, seekLat: lat(), seeks: S.seekCount, remote: !!S.device };
+    return { rtt: S.rtt, jitter, offset: S.clockOffset, precision: S.rtt / 2, seekLat: lat(), seeks: S.seekCount, remote: !!S.device, manual: cfg.offset };
   }
 
   // ---------------- Jam Match ----------------
@@ -1270,6 +1270,8 @@
         relogioOffsetMs: S.clockOffset,
         rttMs: S.rtt,
         atrasoDoSeekMs: Math.round(lat()),
+        atrasoDoComecoMs: Math.round(startLat()),
+        ajusteManualMs: cfg.offset,
         seeksDeCorrecao: S.seekCount,
         metricasAtuais: labMetrics(),
       },
@@ -1342,7 +1344,7 @@
 
     // Comparativo
     const table = `<div class="lab-table"><table>
-        <thead><tr><th>Pessoa</th><th>Onde</th><th class="num">Erro agora</th><th class="num">Erro médio</th><th class="num">Sincronia</th><th class="num">RTT</th><th class="num">Jitter</th><th class="num">Precisão</th><th class="num">Relógio</th><th class="num">Atraso do seek</th><th class="num">Seeks</th></tr></thead>
+        <thead><tr><th>Pessoa</th><th>Onde</th><th class="num">Erro agora</th><th class="num">Erro médio</th><th class="num">Sincronia</th><th class="num">RTT</th><th class="num">Jitter</th><th class="num">Precisão</th><th class="num">Relógio</th><th class="num">Atraso do seek</th><th class="num">Ajuste manual</th><th class="num">Seeks</th></tr></thead>
         <tbody>${ms
           .map(
             (x) => `<tr>
@@ -1356,6 +1358,7 @@
           <td class="num">${x.c.precision == null ? '—' : '±' + f(x.c.precision)}</td>
           <td class="num">${x.c.offset == null ? '—' : (x.c.offset > 0 ? '+' : '') + Math.round(x.c.offset) + ' ms'}</td>
           <td class="num">${f(x.c.seekLat)}</td>
+          <td class="num">${x.c.manual == null ? '—' : (x.c.manual > 0 ? '+' : '') + x.c.manual + ' ms'}</td>
           <td class="num">${x.c.seeks == null ? '—' : x.c.seeks}</td>
         </tr>`
           )
@@ -1405,6 +1408,7 @@
           <dt>Precisão do relógio</dt><dd>Incerteza do relógio sincronizado com o servidor (metade do RTT).</dd>
           <dt>Relógio vs servidor</dt><dd>Diferença entre o relógio do PC e o do servidor. Pode ser grande; o que importa é ser estável.</dd>
           <dt>Atraso do seek</dt><dd>Quanto o Spotify demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
+          <dt>Ajuste manual</dt><dd>O que a pessoa pôs em Ajustes → "Ouvindo eco com outro PC?". Compensa a demora do som até a caixa/fone, que a Jam não mede. Os erros de sincronia já contam com ele.</dd>
           <dt>Seeks de correção</dt><dd>Quantas vezes a extensão pulou a música para acertar a sincronia desde que abriu.</dd>
           <dt>Atraso do loop</dt><dd>Se o servidor está sobrecarregado: acima de ~50 ms começa a atrapalhar.</dd>
         </dl></div>`
@@ -1729,6 +1733,8 @@
   #jam-panel .row{display:flex;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:6px}
   #jam-panel .row:hover{background:var(--jam-hover)}
   #jam-panel .row img{width:48px;height:48px;border-radius:4px;object-fit:cover;background:#282828;flex:none}
+  #jam-panel .offbtns{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+  #jam-panel .offbtns .b{min-width:52px}
   #jam-panel .row .cov{position:relative;flex:none;width:48px;height:48px}
   #jam-panel .row .hplay{position:absolute;left:50%;top:50%;width:32px;height:32px;margin:-16px 0 0 -16px;border:0;border-radius:50%;background:var(--jam-green);color:#000;
     display:flex;align-items:center;justify-content:center;opacity:0;transform:translateY(4px);transition:opacity .15s,transform .15s;box-shadow:0 4px 12px rgba(0,0,0,.5);cursor:pointer}
@@ -2470,8 +2476,13 @@
               }. A Jam compensa sozinha, mas vale acertar: Configurações → Hora e idioma → Data e hora → <b>Sincronizar agora</b>.</p>`
             : ''
         }
-        <h3>Ajuste fino de atraso</h3>
-        <p class="muted small">Use se o seu som sai atrasado (ex.: fone bluetooth). Valor positivo adianta a sua reprodução.</p>
+        <h3>Ouvindo eco com outro PC?</h3>
+        <p class="muted small">Cada PC demora um pouco diferente para o som sair na caixa ou no fone (placa de som, driver, Bluetooth), e a Jam não consegue medir isso. Ouça os dois juntos: se o <b>seu</b> som sai <b>atrás</b>, aperte <b>+</b>; se sai na frente, aperte <b>−</b>. Vale na hora.</p>
+        <div class="offbtns">
+          <button class="b g s" data-a="offadj" data-v="-50">−50</button><button class="b g s" data-a="offadj" data-v="-10">−10</button>
+          <button class="b g s" data-a="offadj" data-v="0">Zerar</button>
+          <button class="b g s" data-a="offadj" data-v="10">+10</button><button class="b g s" data-a="offadj" data-v="50">+50</button>
+        </div>
         <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
         <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · relógio do PC: ${S.clockOffset >= 0 ? '−' : '+'}${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
         ${serverBox}`;
@@ -2705,6 +2716,8 @@
         return send({ t: 'cmd', op: a });
       case 'playnow':
         return send({ t: 'cmd', op: 'playNow', id });
+      case 'offadj':
+        return setManualOffset(Number(el.dataset.v) === 0 ? 0 : cfg.offset + Number(el.dataset.v));
       case 'histplay':
         return send({ t: 'cmd', op: 'playHistory', id });
       case 'rm':
@@ -2776,12 +2789,26 @@
   });
 
   panel.addEventListener('input', (e) => {
-    if (e.target.id === 'jam-offset') {
-      cfg.offset = Number(e.target.value);
-      const v = panel.querySelector('#jam-offset-v');
-      if (v) v.textContent = `${cfg.offset} ms`;
-    }
+    if (e.target.id === 'jam-offset') setManualOffset(Number(e.target.value));
   });
+  // Ajuste manual de atraso (eco com outro PC): grava e corrige já, sem esperar o laço (que podia levar 15 s).
+  function setManualOffset(v) {
+    cfg.offset = Math.max(-500, Math.min(500, Math.round(v / 10) * 10));
+    const val = panel.querySelector('#jam-offset-v');
+    if (val) val.textContent = `${cfg.offset} ms`;
+    const range = panel.querySelector('#jam-offset');
+    if (range && Number(range.value) !== cfg.offset) range.value = String(cfg.offset);
+    clearTimeout(S.offsetTimer);
+    S.offsetTimer = setTimeout(() => {
+      jlog('ajuste manual', { ms: cfg.offset });
+      const p = S.room && S.room.playback;
+      if (!inJam() || S.remote || !p || !p.playing || !P.isPlaying() || currentUri() !== (p.item && p.item.uri)) return;
+      const expected = expectedPosition();
+      if (expected < 0 || nearRoomEnd(3000)) return;
+      S.smallDriftTicks = 0;
+      localSeek(expected + lat());
+    }, 350);
+  }
   panel.addEventListener('change', (e) => {
     if (e.target.id === 'jam-photo' && e.target.files && e.target.files[0]) uploadPhoto(e.target.files[0]);
     if (e.target.id === 'jam-syncremote') {
