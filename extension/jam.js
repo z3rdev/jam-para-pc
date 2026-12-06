@@ -1430,11 +1430,15 @@
     },
   };
 
-  new Spicetify.Topbar.Button('Jam', ICON, () => {
-    if (sideActive) return showSide(false);
-    if (!hasPage() && panel.classList.contains('open') && !panel.classList.contains('side')) return panel.classList.remove('open');
-    openJam();
-  });
+  // Com o custom app instalado, o próprio Spicetify já põe um botão "Jam" na barra de cima (abre /jam-pc).
+  // O botão da extensão só aparece sem o custom app; senão ficavam dois botões iguais lado a lado.
+  if (!hasPage()) {
+    new Spicetify.Topbar.Button('Jam', ICON, () => {
+      if (sideActive) return showSide(false);
+      if (panel.classList.contains('open') && !panel.classList.contains('side')) return panel.classList.remove('open');
+      openJam();
+    });
+  }
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
