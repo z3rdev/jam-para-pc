@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.18.0
+// VERSION: 1.19.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.18.0';
+  const JAM_VERSION = '1.19.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -711,6 +711,7 @@
   const DRIFT_TOLERANCE = 120; // ms: abaixo disso não mexe (seek tem custo audível)
   const SEEK_COOLDOWN = 2000;
   const FINE_TOLERANCE = 35; // ms: erro pequeno e estável que vale um ajuste fino
+  const CALIB_TOLERANCE = 15; // ms: logo depois do ajuste manual de eco
   const AUDIBLE_DRIFT = 80; // ms: acima disso já dá para perceber (faixa verde do Lab); corrige em ~3 s
 
   // Spotify Connect: com a mesma conta tocando no celular/TV, o player deste PC passa a controlar
@@ -965,6 +966,20 @@
         return;
       }
       S.resumeCheck = null;
+    }
+
+    // Logo depois do ajuste manual: corrige até erros pequenos (±15 ms), até 3 vezes em ~9 s, para o
+    // pulo cair onde a pessoa pediu.
+    if (S.calib) {
+      if (S.device || Date.now() > S.calib.until || S.calib.left <= 0 || Math.abs(drift) <= CALIB_TOLERANCE) {
+        if (S.calib.left < 3) jlog('ajuste manual acertado', { drift: Math.round(drift), tentativas: 3 - S.calib.left });
+        S.calib = null;
+      } else if (Date.now() - S.lastSeekAt > 1500) {
+        S.calib.left--;
+        S.smallDriftTicks = 0;
+        localSeek(expected + lat());
+        return;
+      } else return;
     }
 
     // Em outro aparelho o comando vai pela internet e a posição chega com atraso: tolera mais.
@@ -1501,7 +1516,7 @@
           <dt>Relógio vs servidor</dt><dd>Diferença entre o relógio do PC e o do servidor. Pode ser grande; o que importa é ser estável.</dd>
           <dt>Atraso do seek</dt><dd>Quanto o Spotify demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
           <dt>Ajuste manual</dt><dd>O que a pessoa pôs em Ajustes → "Ouvindo eco com outro PC?". Compensa a demora do som até a caixa/fone, que a Jam não mede. Os erros de sincronia já contam com ele.</dd>
-          <dt>Saída de som</dt><dd>Experimento: quanto o Chromium do Spotify estima que o som demora até a caixa/fone (Bluetooth costuma dar 150–250 ms). Ainda não entra na sincronia; serve para comparar com o "Ajuste manual" de quem tirou o eco.</dd>
+          <dt>Saída de som</dt><dd>Experimento: quanto o Chromium do Spotify estima que o som demora até a saída. Nos testes deu ~50 ms em qualquer saída, até no fone Bluetooth (que atrasa 150–250 ms): <b>não</b> enxerga a demora do fone, por isso não entra na sincronia. O eco se resolve no "Ajuste manual".</dd>
           <dt>Seeks de correção</dt><dd>Quantas vezes a extensão pulou a música para acertar a sincronia desde que abriu.</dd>
           <dt>Atraso do loop</dt><dd>Se o servidor está sobrecarregado: acima de ~50 ms começa a atrapalhar.</dd>
         </dl></div>`
@@ -2582,11 +2597,12 @@
             : ''
         }
         <h3>Ouvindo eco com outro PC?</h3>
-        <p class="muted small">Cada PC demora um pouco diferente para o som sair na caixa ou no fone (placa de som, driver, Bluetooth), e a Jam não consegue medir isso. Ouça os dois juntos: se o <b>seu</b> som sai <b>atrás</b>, aperte <b>+</b>; se sai na frente, aperte <b>−</b>. Vale na hora.</p>
+        <p class="muted small">Cada PC demora um pouco diferente para o som sair na caixa ou no fone (placa de som, driver, Bluetooth), e a Jam não consegue medir isso. Ouça os dois juntos: se o <b>seu</b> som sai <b>atrás</b>, aperte <b>+</b>; se sai na frente, aperte <b>−</b>. Vale na hora e fica salvo neste PC.</p>
+        <p class="muted small">Fone ou caixa <b>Bluetooth</b> costuma precisar de <b>150 a 250 ms</b>: comece pelos botões de 100 e 50 e termine com os de 10.</p>
         <div class="offbtns">
-          <button class="b g s" data-a="offadj" data-v="-50">−50</button><button class="b g s" data-a="offadj" data-v="-10">−10</button>
+          <button class="b g s" data-a="offadj" data-v="-100">−100</button><button class="b g s" data-a="offadj" data-v="-50">−50</button><button class="b g s" data-a="offadj" data-v="-10">−10</button>
           <button class="b g s" data-a="offadj" data-v="0">Zerar</button>
-          <button class="b g s" data-a="offadj" data-v="10">+10</button><button class="b g s" data-a="offadj" data-v="50">+50</button>
+          <button class="b g s" data-a="offadj" data-v="10">+10</button><button class="b g s" data-a="offadj" data-v="50">+50</button><button class="b g s" data-a="offadj" data-v="100">+100</button>
         </div>
         <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
         <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · relógio do PC: ${S.clockOffset >= 0 ? '−' : '+'}${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
@@ -2911,8 +2927,9 @@
       const expected = expectedPosition();
       if (expected < 0 || nearRoomEnd(3000)) return;
       S.smallDriftTicks = 0;
+      S.calib = { until: Date.now() + 9000, left: 3 };
       localSeek(expected + lat());
-    }, 350);
+    }, 700); // vários toques seguidos viram um pulo só
   }
   panel.addEventListener('change', (e) => {
     if (e.target.id === 'jam-photo' && e.target.files && e.target.files[0]) uploadPhoto(e.target.files[0]);
