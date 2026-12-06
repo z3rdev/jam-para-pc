@@ -1,0 +1,230 @@
+# MEMÓRIA DO PROJETO — Jam para PC
+
+Contexto para agentes (Claude, Codex, etc.) que forem trabalhar aqui. O [README.md](README.md) explica como usar e instalar. Este arquivo explica **como o código pensa**, as decisões já tomadas e as armadilhas que já custaram tempo.
+
+> Mantenha este arquivo atualizado: ao terminar uma mudança que altera uma regra daqui, edite a seção correspondente e o "Estado atual".
+
+---
+
+## 1. O que é
+
+"Jam" do Spotify para quem usa o **Spotify Desktop no PC**: várias pessoas ouvem a mesma música no mesmo segundo, com fila compartilhada, chat, papéis (anfitrião / co-anfitrião) e Jams salvas.
+
+O projeto tem três partes:
+
+| Parte | Pasta | O que faz |
+|---|---|---|
+| Extensão | `extension/jam.js` | Extensão Spicetify: painel, relógio, correção de sincronia, fila. Toda a lógica do cliente fica aqui (um arquivo só, ~2000 linhas). |
+| Custom app | `extension/jam-pc/` | Página `/jam-pc` dentro do Spotify. Só monta o painel via `window.JamUI.mount(el)`. A rota `/jam` já é da Jam nativa do Spotify. |
+| Servidor | `server/` | Node + `ws`. Mantém as salas em memória e guarda snapshots no banco (knex: Postgres ou MySQL). Também serve a página de convite, o site e os downloads. |
+| Instalador | `installer/` | Tauri 2 (Rust) + `ui/index.html`. Instala o Spicetify, a extensão e o custom app, repara e entra por convite. Embute `jam.js` com `include_str!`. |
+| Deploy | `deploy/` | `deploy.ps1` publica o servidor por Docker na VPS. `sign.ps1` assina o EXE (Certum). |
+
+- **Produção:** `wss://jam.seudominio.com`, atrás do Nginx Proxy Manager, que aponta para o container `jam-server:8787` com Websockets ligado.
+- **Repositório:** público em https://github.com/z3rdev/jam-para-pc, branch `main`, licença MIT.
+
+Idioma: o dono do projeto fala **português (BR)**. Textos da interface, mensagens de commit e comentários do código são em português.
+
+---
+
+## 2. Regras de trabalho com o dono do projeto
+
+- **Push só com "sim" explícito, a cada vez.** Faça o commit local, mostre o resumo e pergunte antes de `git push`. Um "sim" anterior não vale para o próximo push.
+- **Deploy em produção:** rode `.\deploy\deploy.ps1` pelo PowerShell (ver §6). O dono já pede isso normalmente junto com a correção.
+- **Nunca digite senhas.**
+  - O acesso à VPS usa uma chave SSH com um atalho definido em `deploy/deploy.local.ps1`. Esse arquivo fica **fora do git**; nunca copie o nome do atalho para arquivos versionados.
+  - A senha do banco fica só em `server/.env`, também fora do git.
+- **Os proxy hosts do Nginx Proxy Manager o dono cria sozinho.** Diga a ele o que configurar.
+- **Assinatura do EXE:** decisão atual é **deixar sem assinatura** (certificado pago descartado por enquanto). `sign.ps1` fica pronto para o futuro. O deploy só avisa que o EXE está sem assinatura e recusa um EXE assinado com o certificado de TESTE.
+- **Auto-update da extensão** (um loader que baixa o `jam.js` novo sozinho): o dono recusou ("agora não"). Hoje o botão "Baixar" do aviso de versão nova só abre `/download`, que baixa o instalador.
+- **Teste de verdade no Spotify** antes de dar uma correção de sincronia como feita (ver §7). O dono testa com o iPhone e com o PC de um amigo.
+
+---
+
+## 3. Protocolo WebSocket (JSON, campo `t`)
+
+O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` (switch em `msg.t`). O que chega ao cliente é tratado em `extension/jam.js`, função `onMessage`.
+
+**Cliente → servidor:**
+- **Sala:** `create`, `join`, `leave`, `resync`.
+  - `join` leva `{code, uid, name, device, synced, ver}`.
+  - `create` leva `ver` também (o `send()` acrescenta `ver` sozinho).
+- **Aparelho:** `away {device, synced}`, que diz se a pessoa está tocando em outro aparelho pelo Spotify Connect.
+- **Estado de reprodução:** `report`, `duration`, `meta`.
+- **Fila:** `queue:add`, `queue:remove`, `queue:move`.
+- **Comandos:** `cmd {op: play|pause|seek|next|prev, pos, at}`.
+- **Gestão da sala:**
+  - `settings`;
+  - `role` e `transfer`;
+  - `kick` (banimento de 10 min);
+  - `room:save`, `room:unsave` e `room:off` (Jams salvas).
+- **Outros:**
+  - `autoplay {item, playing, pos, at}`: a recomendação do Spotify vira a faixa da sala quando a fila acaba;
+  - `chat`.
+
+**Servidor → cliente:**
+- **Conexão e sala:** `hello` (traz a versão publicada da extensão), `joined`, `state`, `members`, `left`, `kicked {reason, off?}`, `error {code}`, `ack`, `pong`.
+- **Chat:** `chat`, `chat:history`.
+- **Lobby:**
+  - `lobby` é a lista das Jams salvas, para quem está fora de uma Jam;
+  - `lobby:update` é enviado quando uma Jam salva é ligada ou desligada, a quem está fora de sala e "observa" aquele código. Ver `notifyWatchers()`.
+
+**Regras da sala** ficam em `server/src/room.js`:
+- fila sem repetição (`add` recusa uma uri que já está na fila);
+- histórico sem repetição;
+- troca automática de faixa;
+- `autoplay()`, que só aceita a recomendação quando:
+  - a fila está vazia;
+  - faltam menos de 3 s para o fim da faixa;
+  - a sala não está pausada há mais de 20 s;
+  - a uri é diferente da atual.
+
+---
+
+## 4. Modelo de sincronia (o coração; mexa com cuidado)
+
+### Posição da sala e relógio
+
+- A sala guarda a posição como `positionMs` no instante `at`, que é **hora do servidor**. Cada cliente calcula `serverNow = Date.now() + S.clockOffset`, com `clockOffset` medido pelo ping/pong.
+- Leia a posição atual sempre por `progress()`, nunca por `Spicetify.Player.getProgress()` direto. `progress()` aplica a correção de domínio de relógio quando a música toca em outro aparelho; `watchTimestamps()` decide quando aplicar votando.
+
+### Correção
+
+- `applySync()` compara a posição local com a esperada e corrige com **seek**. O Spotify não deixa mudar a velocidade, então não existe correção suave.
+- Tolerâncias:
+
+  | Onde toca | Tolerância | Intervalo mínimo entre seeks |
+  |---|---|---|
+  | No próprio PC | `DRIFT_TOLERANCE` = 120 ms | `SEEK_COOLDOWN` = 2000 ms |
+  | Em outro aparelho (`S.device`) | 200 ms | 4000 ms |
+
+- O atraso de um seek é aprendido separadamente para o PC (`seekLatency`) e para o aparelho remoto (`remoteLatency`). `lat()` escolhe qual usar.
+
+### Intenções
+
+- `intend('play'|'pause')` marca que **nós** pedimos aquilo. `ourIntent(playing)` evita tratar o eco do nosso próprio comando como ação do usuário.
+- As intenções são separadas por tipo (`S.intents.play` / `S.intents.pause`). Por isso um evento de pause atrasado, depois de um pause+play, não pausa a sala inteira.
+
+### Seek do usuário (barra do PC ou do celular)
+
+- `detectUserSeek()` detecta o pulo e manda `cmd seek`. Depois disso o laço **não corrige** até o servidor responder (`S.awaitSeekUntil`).
+- Antes dessa espera, o `applySync` desfazia o seek no mesmo tick e "a barra não aceitava".
+- Caminho de **drift grande** (> 2500 ms): também vira seek da sala, mas só quando:
+  - não acabou de trocar de faixa (`S.playbackAt`);
+  - não acabou de trocar de aparelho (`S.deviceAt`);
+  - não está carregando;
+  - não está perto do fim;
+  - a pessoa pode controlar a sala.
+
+  Sem esses filtros, ele revertia seeks feitos por outras pessoas.
+
+### Pausa
+
+- Ao pausar, todos param no **ponto exato** de quem pausou: o comando leva `pos`.
+- No ramo pausado, `S.pausedSeek` evita repetir o seek (janela de 2500 ms remoto, 1000 ms local).
+
+### Outro aparelho via Spotify Connect
+
+- `checkDevice()` lê `Spicetify.Platform.ConnectAPI.state.activeDevice`. Com `cfg.syncRemote` ligado (padrão), a Jam **continua sincronizando** mesmo quando o som sai pelo celular: os comandos passam pelo PC.
+- `markResume()` faz até 2 correções rápidas depois de dar play num aparelho remoto.
+- Medido num iPhone real: os timestamps do estado remoto já chegam no relógio **local** do PC. A hipótese de "relógio do celular adiantado" foi descartada; a correção adaptativa ficou só como proteção.
+
+### Fim de faixa e recomendação
+
+- Perto do fim, quando a fila está vazia e a recomendação está ligada (`settings.autoplay`, padrão `true`), o **líder** deixa o Spotify tocar a recomendação e manda `autoplay` para a sala. Ver `letAutoplay()`, `autoplayLeader()` e `sendAutoplay()`.
+- Sem recomendação, a extensão pausa ~200 ms antes do fim. Isso evita o "gaguejo" de o Spotify começar outra música por conta própria.
+
+### Fila nativa do Spotify
+
+- `hookSpotifyQueue()` intercepta `addToQueue`, `insertIntoQueue` e `playAsNextInQueue`: dentro de uma Jam, o item vai para a fila **da Jam**.
+- `drainSpotifyQueue()` roda a cada 1 s. Ele pega o que entrou na fila local por outros caminhos (inclusive pelo celular), manda para a Jam e remove da fila local. `takenQueue` guarda os uids já processados.
+
+---
+
+## 5. Versões
+
+- **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de `jam.js`. Suba **os dois** a cada mudança no cliente.
+  - Sobe o minor para recurso e o patch para correção.
+  - O servidor lê a versão publicada do próprio `jam.js` e avisa quem está desatualizado.
+  - Na aba Pessoas aparece a etiqueta laranja "versão antiga" ou "vX.Y.Z".
+- **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
+- **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
+
+**Estado atual (dez/2026):** extensão **1.6.0**, instalador **1.2.0**.
+
+---
+
+## 6. Rodar, testar, publicar
+
+```powershell
+# testes do servidor (salas simuladas de ponta a ponta) — devem terminar com "OK: todos os testes passaram"
+cd server; npm test
+
+# instalar a extensão local no Spotify deste PC
+Copy-Item extension\jam.js "$env:APPDATA\spicetify\Extensions\jam.js" -Force
+spicetify --bypass-admin -q refresh -e
+
+# publicar servidor + jam.js + instalador (se compilado) na VPS
+.\deploy\deploy.ps1
+```
+
+- `deploy.ps1` faz o seguinte:
+  - copia `jam.js` (e o EXE, se existir) para `server/public/`, que é gitignored;
+  - gera `versions.json`;
+  - empacota a pasta e envia por `scp`;
+  - roda `docker compose up -d --build` e espera o container ficar `healthy`.
+- O destino é o atalho SSH de `deploy/deploy.local.ps1`, ou `-Server`, ou `$env:JAM_SSH_HOST`.
+- Sem `DB_CLIENT` no `.env`, o servidor roda só em memória e as salas somem ao reiniciar.
+- **Rotas HTTP:**
+  - `/` é o site;
+  - `/j/CODIGO` é a página de convite;
+  - `/download` baixa o instalador;
+  - `/version` traz as versões publicadas;
+  - também servem os ícones de `server/assets/` e `/site.webmanifest`.
+- Ao mexer em regra de sala: **acrescente um caso em `server/test/sim.js`** e rode `npm test`.
+
+---
+
+## 7. Teste no Spotify de verdade (para correções de sincronia)
+
+O que funcionou nesta base:
+
+1. Feche o Spotify e abra com depuração remota:
+
+   ```powershell
+   & "$env:APPDATA\Spotify\Spotify.exe" --remote-debugging-port=9229
+   ```
+
+2. Pela CDP (`http://127.0.0.1:9229/json`), rode scripts Node que:
+   - leem `Spicetify.Player`, `Spicetify.Platform.PlayerAPI` e `ConnectAPI`;
+   - leem o estado da extensão;
+   - registram os comandos enviados à sala.
+
+   Esses scripts são descartáveis: deixe-os na pasta temporária, fora do repo.
+3. Para cenários com celular: peça ao dono para mudar o som para o iPhone, pausar ou pular, e meça do lado do PC. Rode a medição em segundo plano **antes** de pedir a ação, porque ele precisa de alguns segundos.
+4. **No fim, sempre reabra o Spotify normalmente, sem a porta de depuração.**
+
+---
+
+## 8. Armadilhas conhecidas
+
+- **Seek desfeito no mesmo tick**, antes do servidor responder. Já resolvido com `awaitSeekUntil`; não remova essa espera.
+- **Eco de comando tratado como ação do usuário.** Use `intend()` e `ourIntent()` em todo play, pause ou seek que a extensão fizer.
+- **Pausas repetidas no fim da fila:** era o autoplay do Spotify começando uma recomendação. Ver §4.
+- **Saved Jam desligada e religada aparecia "offline"** para quem estava fora. Resolvido na 1.6.0:
+  - o servidor manda `lobby:update` a quem observa o código;
+  - o cliente guarda `offRoom` quando recebe `kicked {off:true}`;
+  - `rejoinIfBack()` volta sozinho se a Jam for religada em até 12 h.
+- **APIs internas do Spotify** (`PlayerAPI._queue`, `PlaylistAPI`, `ConnectAPI`) mudam entre versões. Proteja sempre com `?.` e try/catch.
+- **Layout do site no celular:** use flex com `min-height:100dvh`, não grid com `place-items:center`, que estourava a largura.
+- **Nomes grandes na aba Pessoas:** as ações são **ícones** dentro do cartão da pessoa (`.pacts`), não botões com texto. "Remover" e "tornar anfitrião" pedem um segundo clique para confirmar.
+- **Heredoc no Bash com `\n` em Python** quebrou edições antes. Para editar código, prefira a ferramenta de edição de arquivo.
+
+---
+
+## 9. Ideias em aberto (não pedidas ainda)
+
+- Teste real com dois PCs (o dono e o amigo) na 1.6.0.
+- Ajuste manual de atraso por aparelho, caso o celular continue ~1 s fora.
+- Loader de auto-update da extensão (recusado por enquanto).
+- Assinar o EXE: SignPath (grátis para open source, com aprovação) ou Certum (pago).
