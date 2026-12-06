@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.20.0
+// VERSION: 1.21.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.20.0';
+  const JAM_VERSION = '1.21.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -2674,7 +2674,7 @@
           <button class="b g s" data-a="offadj" data-v="0">Zerar</button>
           <button class="b g s" data-a="offadj" data-v="10">+10</button><button class="b g s" data-a="offadj" data-v="50">+50</button><button class="b g s" data-a="offadj" data-v="100">+100</button>
         </div>
-        <input id="jam-offset" type="range" min="-500" max="500" step="10" value="${cfg.offset}" style="margin-top:8px">
+        <input id="jam-offset" type="range" min="-1500" max="1500" step="10" value="${cfg.offset}" style="margin-top:8px">
         <div class="muted small">Atual: <b id="jam-offset-v">${cfg.offset} ms</b> · relógio do PC: ${S.clockOffset >= 0 ? '−' : '+'}${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s · ajuste aprendido: ${Math.round(S.seekLatency)} ms${S.device ? ` (no ${esc(S.device)}: ${Math.round(S.remoteLatency)} ms)` : ''} · ping: ${S.rtt} ms</div>
         ${serverBox}`;
     }
@@ -2986,7 +2986,7 @@
   });
   // Ajuste manual de atraso (eco com outro PC): grava e corrige já, sem esperar o laço (que podia levar 15 s).
   function setManualOffset(v) {
-    cfg.offset = Math.max(-500, Math.min(500, Math.round(v / 10) * 10));
+    cfg.offset = Math.max(-1500, Math.min(1500, Math.round(v / 10) * 10)); // até 1,5 s: TV, receiver e Bluetooth ruim passam de 500 ms
     const val = panel.querySelector('#jam-offset-v');
     if (val) val.textContent = `${cfg.offset} ms`;
     const range = panel.querySelector('#jam-offset');
