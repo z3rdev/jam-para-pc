@@ -53,7 +53,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Aparelho:** `away {device, synced}`, que diz se a pessoa está tocando em outro aparelho pelo Spotify Connect.
 - **Estado de reprodução:** `report`, `duration`, `meta`.
 - **Fila:** `queue:add`, `queue:remove`, `queue:move`.
-- **Comandos:** `cmd {op: play|pause|seek|next|prev, pos, at}`.
+- **Comandos:** `cmd {op: play|pause|seek|next|prev, pos, at}`, `cmd {op: playNow, id}` (item da fila) e `cmd {op: playHistory, id}` (desde a 1.13.0: toca de novo uma música do Histórico, `room.playHistory()`; ganha id novo, "adicionada por" vira quem apertou e sai da fila se também estava lá). Todos exigem controle, menos pause. No Histórico o botão é o play verde redondo em cima da capa (`row(item, acts, play)`, classe `.hplay`), só para quem pode controlar.
 - **Gestão da sala:**
   - `settings`;
   - `role` e `transfer`;
@@ -190,7 +190,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.12.0**, publicada em 06/12/2026 (botão Baixar log no Lab); antes, **1.11.0**, em 05/12/2026 (página própria do Jam Sync Lab; métricas também com a música pausada); antes, **1.10.0** (gêneros e artistas parecidos no Jam Match via Deezer/TheAudioDB/MusicBrainz/ListenBrainz; abas da coluna lateral quebram linha); antes, **1.9.0** (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.13.0** pronta e não publicada (play no Histórico; precisa do servidor novo); publicada: **1.12.0**, em 06/12/2026 (botão Baixar log no Lab); antes, **1.11.0**, em 05/12/2026 (página própria do Jam Sync Lab; métricas também com a música pausada); antes, **1.10.0** (gêneros e artistas parecidos no Jam Match via Deezer/TheAudioDB/MusicBrainz/ListenBrainz; abas da coluna lateral quebram linha); antes, **1.9.0** (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 

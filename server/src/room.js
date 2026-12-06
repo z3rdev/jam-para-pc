@@ -284,6 +284,17 @@ class Room {
     this.startItem(item);
   }
 
+  // Toca de novo uma música do histórico (botão de play no Histórico). Vira "adicionada por" quem apertou.
+  playHistory(id, by) {
+    const idx = this.history.findIndex((h) => h.id === id);
+    if (idx < 0) return false;
+    const [old] = this.history.splice(idx, 1);
+    const item = { ...old, id: newId(), addedBy: (by && by.name) || old.addedBy, addedByUid: (by && by.uid) || old.addedByUid };
+    this.queue = this.queue.filter((q) => q.uri !== item.uri); // se também estava na fila, não toca duas vezes
+    this.startItem(item);
+    return true;
+  }
+
   // ---------- fila ----------
   add(raw, addedBy, { playNext = false, uid = '' } = {}) {
     if (this.queue.length >= MAX_QUEUE) return null;

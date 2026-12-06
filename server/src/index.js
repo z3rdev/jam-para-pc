@@ -480,6 +480,8 @@ function handle(ws, msg) {
           return room.prev();
         case 'playNow':
           return room.playNow(msg.id);
+        case 'playHistory': // tocar de novo uma música do Histórico
+          return room.playHistory(msg.id, by);
       }
       return;
     }

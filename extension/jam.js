@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.12.0
+// VERSION: 1.13.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.12.0';
+  const JAM_VERSION = '1.13.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1664,6 +1664,12 @@
   #jam-panel .row{display:flex;align-items:center;gap:12px;padding:8px;margin:0 -8px;border-radius:6px}
   #jam-panel .row:hover{background:var(--jam-hover)}
   #jam-panel .row img{width:48px;height:48px;border-radius:4px;object-fit:cover;background:#282828;flex:none}
+  #jam-panel .row .cov{position:relative;flex:none;width:48px;height:48px}
+  #jam-panel .row .hplay{position:absolute;left:50%;top:50%;width:32px;height:32px;margin:-16px 0 0 -16px;border:0;border-radius:50%;background:var(--jam-green);color:#000;
+    display:flex;align-items:center;justify-content:center;opacity:0;transform:translateY(4px);transition:opacity .15s,transform .15s;box-shadow:0 4px 12px rgba(0,0,0,.5);cursor:pointer}
+  #jam-panel .row:hover .hplay{opacity:1;transform:none}
+  #jam-panel .row .hplay:hover{transform:scale(1.08);background:#3be477}
+  #jam-panel .row .hplay svg.ic{width:14px;height:14px;margin-left:2px}
   #jam-panel .row .t{flex:1;min-width:0}
   #jam-panel .row .t div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   #jam-panel .row .t .n{font-size:16px}
@@ -1996,9 +2002,11 @@
     const color = a <= 80 ? '#1db954' : a <= 250 ? '#f5c518' : '#e22134';
     return { txt: `${d > 0 ? '+' : ''}${Math.round(d)} ms`, color };
   }
-  function row(item, acts) {
+  // play: botão redondo verde em cima da capa (aparece ao passar o mouse), como no Spotify.
+  function row(item, acts, play) {
+    const img = `<img src="${esc(item.image)}" onerror="this.style.visibility='hidden'">`;
     return `<div class="row" data-id="${esc(item.id)}">
-      <img src="${esc(item.image)}" onerror="this.style.visibility='hidden'">
+      ${play ? `<div class="cov">${img}${play}</div>` : img}
       <div class="t"><div class="n">${esc(item.name || item.uri)}</div><div class="muted">${esc(item.artists)}${
         item.addedBy ? ` · por ${esc(item.addedBy)}` : ''
       }</div></div>
@@ -2297,7 +2305,9 @@
       const seen = new Set();
       const list = r.history.slice().reverse().filter((h) => !seen.has(h.uri) && seen.add(h.uri));
       content = `<h3>Tocadas na Jam${list.length ? ` <span class="muted" style="font-weight:400">· ${list.length}</span>` : ''}</h3>${
-        list.length ? list.map((h) => row(h, '')).join('') : '<p class="muted">Nenhuma música tocou ainda.</p>'
+        list.length
+          ? list.map((h) => row(h, '', canControl() ? `<button class="hplay" data-a="histplay" title="Tocar de novo na Jam">${IC.play}</button>` : '')).join('')
+          : '<p class="muted">Nenhuma música tocou ainda.</p>'
       }`;
     } else if (tab === 'chat') {
       S.unread = 0;
@@ -2630,6 +2640,8 @@
         return send({ t: 'cmd', op: a });
       case 'playnow':
         return send({ t: 'cmd', op: 'playNow', id });
+      case 'histplay':
+        return send({ t: 'cmd', op: 'playHistory', id });
       case 'rm':
         return send({ t: 'queue:remove', id });
       case 'up':

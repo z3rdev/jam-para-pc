@@ -326,6 +326,21 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert.deepStrictEqual(e.queue.map((q) => q.name), ['a', 'b']);
     assert.deepStrictEqual(e.history.map((q) => q.name), ['d', 'c']);
     console.log('fila e histórico sem repetidas ok');
+    // tocar de novo pelo Histórico
+    const h = new Room('TESTE4', 'x');
+    h.add(T('HIST00000001', 10000, 'Um'), 'Ana', { uid: 'a' });
+    h.add(T('HIST00000002', 10000, 'Dois'), 'Ana', { uid: 'a' });
+    h.add(T('HIST00000001', 10000, 'Um'), 'Ana', { uid: 'a' }); // "Um" está tocando, então entra de novo na fila
+    h.next(); // toca "Dois"; "Um" vai para o histórico
+    const um = h.history.find((x) => x.name === 'Um');
+    assert(h.playHistory(um.id, { uid: 'b', name: 'Beto' }), 'toca do histórico');
+    assert.strictEqual(h.playback.item.name, 'Um');
+    assert.strictEqual(h.playback.item.addedBy, 'Beto', 'vira adicionada por quem apertou');
+    assert(h.playback.item.id !== um.id, 'id novo');
+    assert(!h.queue.some((q) => q.uri === um.uri), 'sai da fila para não tocar duas vezes');
+    assert.deepStrictEqual(h.history.map((x) => x.name), ['Dois'], 'a que tocava vai para o histórico, sem repetir');
+    assert(!h.playHistory('nao-existe', null), 'id desconhecido não faz nada');
+    console.log('tocar de novo pelo histórico ok');
   }
 
   // identidade: o uid vem da chave secreta; quem só sabe o uid de alguém não se passa por ele
