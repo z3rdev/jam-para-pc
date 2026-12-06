@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.11.0
+// VERSION: 1.12.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.11.0';
+  const JAM_VERSION = '1.12.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -265,6 +265,30 @@
     }
   }
 
+  // ---------------- registro de eventos (Jam Sync Lab → Baixar log) ----------------
+  // Fica só na memória deste PC (últimos 3000 eventos) e só sai quando a pessoa baixa o arquivo.
+  // Nunca guarda chave, token, senha, foto nem texto do chat.
+  const LOG_MAX = 3000;
+  const evLog = [];
+  const SECRET = new Set(['key', 'legacyUid', 'token', 'password', 'pass', 'data', 'text', 'tracks', 'artists']);
+  function slim(v, depth = 0) {
+    if (v == null || typeof v === 'number' || typeof v === 'boolean') return v;
+    if (typeof v === 'string') return v.length > 160 ? v.slice(0, 160) + '…' : v;
+    if (depth > 2) return '…';
+    if (Array.isArray(v)) return v.length > 6 ? `[${v.length} itens]` : v.map((x) => slim(x, depth + 1));
+    if (typeof v === 'object') {
+      const o = {};
+      for (const k of Object.keys(v)) o[k] = SECRET.has(k) ? '(omitido)' : slim(v[k], depth + 1);
+      return o;
+    }
+    return String(v);
+  }
+  function jlog(type, data) {
+    evLog.push([Date.now(), type, data === undefined ? null : slim(data)]);
+    if (evLog.length > LOG_MAX) evLog.splice(0, evLog.length - LOG_MAX);
+  }
+  const pbInfo = (pb) => pb && { playing: !!pb.playing, uri: pb.item ? pb.item.uri : null, positionMs: pb.positionMs, at: pb.at, by: pb.by ? pb.by.name : null };
+
   // ---------------- conexão ----------------
   function connect() {
     try {
@@ -279,6 +303,7 @@
     }
     S.ws = ws;
     ws.onopen = () => {
+      jlog('conectado', { server: cfg.server });
       S.connected = true;
       S.reconnectDelay = 1000;
       S.clockSamples = [];
@@ -288,8 +313,9 @@
       requestLobby();
       render();
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (S.ws !== ws) return;
+      jlog('desconectado', { code: ev && ev.code, retryMs: S.reconnectDelay });
       S.connected = false;
       render();
       setTimeout(connect, S.reconnectDelay);
@@ -303,6 +329,8 @@
       } catch {
         return;
       }
+      if (msg.t === 'state') jlog('recebido', { t: 'state', playback: pbInfo(msg.state && msg.state.playback), queue: msg.state && (msg.state.queue || []).length });
+      else if (!['pong', 'lab', 'chat:history', 'chat', 'match', 'lobby', 'lobby:update'].includes(msg.t)) jlog('recebido', msg);
       onMessage(msg);
     };
   }
@@ -314,6 +342,7 @@
       if (cfg.legacyUid) msg.legacyUid = cfg.legacyUid;
       delete msg.uid;
     }
+    if (msg.t !== 'ping' && msg.t !== 'report' && msg.t !== 'match:profile' && msg.t !== 'chat') jlog('enviado', msg);
     if (S.ws && S.ws.readyState === 1) {
       S.ws.send(JSON.stringify(msg));
       return true;
@@ -343,6 +372,8 @@
     if (rtt < 0 || rtt > 5000) return;
     const offset = msg.s - (msg.c + rtt / 2);
     S.clockSamples.push({ rtt, offset, at: t1 });
+    (S.clockLog = S.clockLog || []).push([t1, rtt, Math.round(offset)]);
+    if (S.clockLog.length > 400) S.clockLog.shift();
     if (S.clockSamples.length > 20) S.clockSamples.shift();
     const best = S.clockSamples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
     S.clockOffset = best.offset;
@@ -554,15 +585,18 @@
   const playerReady = () => !!(Spicetify.Player && Spicetify.Player.origin);
   function localPlay() {
     if (!playerReady()) return;
+    jlog('tocar (local)', { pos: Math.round(progress()) });
     intend('play');
     P.play();
   }
   function localPause() {
     if (!playerReady()) return;
+    jlog('pausar (local)', { pos: Math.round(progress()) });
     intend('pause');
     P.pause();
   }
   function localSeek(ms) {
+    jlog('seek (correção)', { de: Math.round(progress()), para: Math.round(ms), drift: S.drift == null ? null : Math.round(S.drift), seekLat: Math.round(lat()) });
     S.seekCount++;
     guard();
     S.lastSeekAt = Date.now();
@@ -571,6 +605,7 @@
   }
   function localLoad(uri) {
     if (!playerReady()) return; // Spotify ainda abrindo: tenta no próximo ciclo
+    jlog('carregar música', { uri });
     intend('play');
     guard(4000);
     S.loadingUri = uri;
@@ -917,6 +952,8 @@
     if (detectUserSeek()) return false;
     if (Date.now() < (S.awaitSeekUntil || 0)) return false; // pulo da pessoa enviado: espera a sala responder
     applySync(false);
+    (S.driftLog = S.driftLog || []).push([Date.now(), S.drift == null ? null : Math.round(S.drift)]);
+    if (S.driftLog.length > 1200) S.driftLog.shift();
     let sent = false;
     if (S.drift != null) {
       send(labDue ? { t: 'report', drift: S.drift, lab: labMetrics() } : { t: 'report', drift: S.drift });
@@ -1134,16 +1171,72 @@
     if (b.dataset.lab === 'back') {
       labView = false;
       showPageView();
+    } else if (b.dataset.lab === 'download') {
+      downloadLog();
     } else if (b.dataset.lab === 'help') {
       labHelp = !labHelp;
       renderLab();
     }
   });
 
+  // Arquivo para análise: métricas do Lab (todas as pessoas, vindas do servidor) + o que este PC registrou.
+  function buildLog() {
+    const r = S.room || {};
+    const iso = (t) => new Date(t).toISOString();
+    let spotify = null;
+    try {
+      spotify = Spicetify.Platform.version || null;
+    } catch {}
+    return {
+      formato: 'jam-sync-lab-log/1',
+      geradoEm: iso(Date.now()),
+      fusoHorario: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      app: { extensao: JAM_VERSION, spotify, navegador: navigator.userAgent, servidor: cfg.server },
+      eu: { uid: cfg.uid, conta: S.account ? S.account.username : null, nome: myName(), aparelho: S.device || null, remoto: !!S.remote },
+      sala: {
+        codigo: r.code || null,
+        nome: r.saved ? r.saved.name : null,
+        playback: pbInfo(r.playback),
+        fila: (r.queue || []).length,
+        membros: (r.members || []).map((m) => ({ uid: m.uid, nome: m.name, online: m.online, aparelho: m.device, versao: m.ver, drift: m.drift })),
+      },
+      sincronia: {
+        driftAtual: S.drift,
+        relogioOffsetMs: S.clockOffset,
+        rttMs: S.rtt,
+        atrasoDoSeekMs: Math.round(lat()),
+        seeksDeCorrecao: S.seekCount,
+        metricasAtuais: labMetrics(),
+      },
+      colunas: { drift: ['quando', 'driftMs'], relogio: ['quando', 'rttMs', 'offsetMs'], eventos: ['quando', 'tipo', 'dados'] },
+      drift: (S.driftLog || []).map(([t, d]) => [iso(t), d]),
+      relogio: (S.clockLog || []).map(([t, a, b]) => [iso(t), a, b]),
+      eventos: evLog.map(([t, type, d]) => [iso(t), type, d]),
+      lab: S.lab ? { recebidoEm: iso(S.labAt), servidor: S.lab.server, historicoServidor: S.labSrv || [], membros: S.lab.members } : null,
+    };
+  }
+  function downloadLog() {
+    const r = S.room || {};
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const name = `jam-log-${r.code || 'sem-sala'}-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.json`;
+    const blob = new Blob([JSON.stringify(buildLog(), null, 1)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    jlog('log baixado', { arquivo: name });
+    notify(`Jam: log salvo (${name})`);
+  }
+
   function labPageHtml() {
     const head = (sub) => `<header class="lab-head">
         <div><div class="lab-eyebrow">Jam Sync Lab <span class="tag">dev</span></div><h1>Diagnóstico da sincronia</h1><div class="muted">${sub}</div></div>
-        <button class="lab-back" data-lab="back">← Voltar para a Jam</button>
+        <div class="lab-acts">${inJam() ? '<button class="lab-dl" data-lab="download">Baixar log</button>' : ''}<button class="lab-back" data-lab="back">← Voltar para a Jam</button></div>
       </header>`;
     if (!isDev()) return head('Só contas de desenvolvimento veem o Lab.');
     if (!inJam()) return head('Entre numa Jam para ver as métricas.');
@@ -1611,6 +1704,9 @@
   #jam-lab h1{font-size:32px;font-weight:800;margin:4px 0 6px;letter-spacing:-.01em}
   #jam-lab h2{font-size:18px;font-weight:700;margin:28px 0 12px}
   #jam-lab .lab-back{background:transparent;color:#fff;border:1px solid #727272;border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;cursor:pointer}
+  #jam-lab .lab-acts{display:flex;gap:8px;flex-wrap:wrap}
+  #jam-lab .lab-dl{background:#1ed760;color:#000;border:0;border-radius:999px;padding:9px 18px;font-weight:700;font-size:14px;cursor:pointer}
+  #jam-lab .lab-dl:hover{background:#3be477;transform:scale(1.03)}
   #jam-lab .lab-back:hover{border-color:#fff;transform:scale(1.03)}
   #jam-lab .lab-live{display:inline-block;width:8px;height:8px;border-radius:50%;background:#777;margin-right:6px;vertical-align:middle}
   #jam-lab .lab-live.on{background:#1ed760;box-shadow:0 0 0 3px #1ed76033}
