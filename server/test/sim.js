@@ -13,6 +13,26 @@ const { server, rooms, limits, createdByIp, authByIp, accounts } = require('../s
 const { uidFromKey } = require('../src/auth');
 const { Room } = require('../src/room');
 
+// Deezer falso: os testes nunca chamam APIs de verdade (gêneros e artistas parecidos do Jam Match).
+const FAKE_DEEZER = {
+  'Artista 1': { id: 1, related: ['Artista 9'], genre: 79 },
+  'Artista 9': { id: 9, related: ['Artista 1'], genre: 79 },
+  'Artista 2': { id: 2, related: [], genre: 80 },
+};
+require('../src/enrich').setFetcherForTest(async (url) => {
+  const u = new globalThis.URL(url);
+  if (u.hostname !== 'api.deezer.com') return null;
+  if (u.pathname === '/genre') return { data: [{ id: 79, name: 'Samba/Pagode' }, { id: 80, name: 'Sertanejo' }] };
+  if (u.pathname === '/search/artist') {
+    const a = FAKE_DEEZER[u.searchParams.get('q')];
+    return { data: a ? [{ id: a.id, name: u.searchParams.get('q') }] : [] };
+  }
+  const m = u.pathname.match(/^\/artist\/(\d+)\/(related|albums)$/);
+  const a = m && Object.values(FAKE_DEEZER).find((v) => String(v.id) === m[1]);
+  if (!a) return { data: [] };
+  return m[2] === 'related' ? { data: a.related.map((n) => ({ name: n })) } : { data: [{ genre_id: a.genre }, { genre_id: a.genre }] };
+});
+
 const URL = `ws://localhost:${process.env.PORT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -622,6 +642,37 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert(!nao.msgs.some((m) => m.t === 'lab'), 'convidado sem conta não recebe o Lab');
     for (const c of [lia, max, nao, zoe]) c.ws.close();
     console.log('Jam Sync Lab: só a conta de desenvolvimento recebe as métricas ok');
+  }
+
+  // Jam Match com gêneros e artistas parecidos (Deezer): sem nenhum artista igual não dá mais 0%
+  {
+    const last = (c, t) => c.msgs.filter((m) => m.t === t).pop();
+    const id = (n) => ('T' + String(n).padStart(21, '0')).slice(0, 22);
+    const art = (n) => ('A' + String(n).padStart(21, '0')).slice(0, 22);
+    const tr = (n, a) => [id(n), 'Faixa ' + n, art(a), 'Artista ' + a, '', 200000];
+    const ana = client('Ana3');
+    const kai = client('Kai3');
+    await Promise.all([ana.ready, kai.ready]);
+    ana.send({ t: 'create', name: 'Ana3' });
+    await sleep(80);
+    kai.send({ t: 'join', code: ana.state.code, name: 'Kai3' });
+    await sleep(80);
+    ana.send({ t: 'match:profile', tracks: [tr(1, 1), tr(2, 1), tr(3, 2)], artists: [[art(1), 'Artista 1'], [art(2), 'Artista 2']] });
+    kai.send({ t: 'match:profile', tracks: [tr(70, 9), tr(71, 9)], artists: [[art(9), 'Artista 9']] });
+    await sleep(900);
+    const before = last(ana, 'match').pairs[0];
+    assert.strictEqual(before.artists.length, 0, 'nenhum artista igual');
+    // a consulta ao Deezer (falso) termina e o servidor recalcula sozinho
+    for (let i = 0; i < 30 && !(last(ana, 'match').pairs[0].genres || []).length; i++) await sleep(500);
+    const after = last(ana, 'match').pairs[0];
+    assert.deepStrictEqual(after.genres, ['Samba/Pagode'], 'gênero em comum: ' + JSON.stringify(after.genres));
+    assert(after.near.includes('Artista 9') || after.near.includes('Artista 1'), 'artistas parecidos: ' + JSON.stringify(after.near));
+    assert(after.pct > before.pct && after.pct > 0, `parecidos sobem a porcentagem (${before.pct}% -> ${after.pct}%)`);
+    assert.deepStrictEqual(last(kai, 'match').roomGenres, ['Samba/Pagode'], 'gêneros da Jam: só os de 2+ pessoas');
+    assert(!JSON.stringify(last(kai, 'match')).includes('Sertanejo'), 'gênero de uma pessoa só não vaza');
+    ana.ws.close();
+    kai.ws.close();
+    console.log(`Jam Match com Deezer: ${before.pct}% -> ${after.pct}% (gênero e artistas parecidos) ok`);
   }
 
   console.log('\nOK: todos os testes passaram');

@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.9.0
+// VERSION: 1.10.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.9.0';
+  const JAM_VERSION = '1.10.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -969,7 +969,7 @@
     }
     const M = S.match;
     if (!M || (M.participants || []).length < 2) {
-      return `<h3>Jam Match</h3><p class="muted">Compara as músicas curtidas e os artistas que cada pessoa segue no Spotify e mostra a compatibilidade e as músicas em comum. Aparece quando houver pelo menos duas pessoas na Jam com o Match ligado.</p>`;
+      return `<h3>Jam Match</h3><p class="muted">Compara as músicas curtidas, os artistas que cada pessoa segue no Spotify, os gêneros e os artistas parecidos, e mostra a compatibilidade e as músicas em comum. Aparece quando houver pelo menos duas pessoas na Jam com o Match ligado.</p>`;
     }
     const bar = (pct) =>
       `<div class="mbar"><span style="width:${Math.max(2, pct)}%;background:${pct >= 60 ? 'var(--jam-green)' : pct >= 30 ? '#f5c518' : '#777'}"></span></div>`;
@@ -980,13 +980,21 @@
       const ub = memb(p.b);
       const other = p.a === me ? ub : ua;
       const who = solo ? `${avatar(other.name, other.uid, other.av)}<div class="t"><div class="n">${esc(other.name)}</div>` : `${avatar(ua.name, ua.uid, ua.av)}<div class="t"><div class="n">${esc(ua.name)} e ${esc(ub.name)}</div>`;
-      const what = [p.artists.length ? `Curtem ${esc(p.artists.join(', '))}` : '', p.tracks ? `${p.tracks} música(s) curtida(s) em comum` : ''].filter(Boolean).join(' · ');
+      const what = [
+        p.artists.length ? `Curtem ${esc(p.artists.join(', '))}` : '',
+        p.tracks ? `${p.tracks} música(s) curtida(s) em comum` : '',
+        (p.genres || []).length ? `Gostam de ${esc(p.genres.join(', '))}` : '',
+        (p.near || []).length ? `Artistas parecidos: ${esc(p.near.join(', '))}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
       return `<div class="row match">${who}${bar(p.pct)}<div class="muted small">${what || 'Ainda nada em comum'}</div></div><b class="mpct">${p.pct}%</b></div>`;
     };
     const sug = (M.suggestions || []).filter((x) => !r.queue.some((q) => q.uri === x.uri) && !(r.playback.item && r.playback.item.uri === x.uri));
     return `<div class="mhead"><div><h3 style="margin:0">Jam Match</h3><div class="muted small">${M.participants.length} pessoas comparadas</div></div>${
       M.roomPct != null ? `<div class="mroom"><b>${M.roomPct}%</b><span class="muted small">a Jam combina</span></div>` : ''
     }</div>
+      ${(M.roomGenres || []).length ? `<div class="mgen">${M.roomGenres.map((g) => `<span>${esc(g)}</span>`).join('')}</div>` : ''}
       ${mine.length ? `<h3>Você e…</h3>${mine.map((p) => pairRow(p, true)).join('')}` : ''}
       ${others.length ? `<h3>${mine.length ? 'Os outros' : 'Quem combina'}</h3>${others.slice(0, 10).map((p) => pairRow(p, false)).join('')}` : ''}
       <h3>Músicas em comum</h3>${
@@ -1366,8 +1374,8 @@
   #jam-panel .play-btn svg.ic{width:16px;height:16px}
   #jam-panel .or{display:flex;align-items:center;gap:10px;color:var(--jam-muted);font-size:12px;margin:16px 0 8px}
   #jam-panel .or:before,#jam-panel .or:after{content:"";flex:1;height:1px;background:#2f2f2f}
-  #jam-panel .chips{display:flex;gap:8px;margin:16px 0 4px}
-  #jam-panel .chips button{background:var(--jam-card);color:#fff;border:0;border-radius:999px;padding:6px 12px;font-size:14px}
+  #jam-panel .chips{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0 4px;max-width:100%}
+  #jam-panel .chips button{background:var(--jam-card);color:#fff;border:0;border-radius:999px;padding:6px 12px;font-size:14px;white-space:nowrap;flex:0 0 auto}
   #jam-panel .chips button:hover{background:#2a2a2a}
   #jam-panel .chips button.on{background:#fff;color:#000}
   #jam-panel .now{display:flex;gap:12px;align-items:center;padding:8px;margin:0 -8px;border-radius:6px}
@@ -1415,6 +1423,8 @@
   #jam-panel details{margin-top:24px}
   #jam-panel summary{cursor:pointer;color:var(--jam-muted);font-size:13px}
   #jam-panel .warn{color:#f5c518;font-size:13px;margin:8px 0}
+  #jam-panel .mgen{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 2px}
+  #jam-panel .mgen span{background:#1db95422;color:var(--jam-green);border-radius:999px;padding:3px 10px;font-size:12px;font-weight:600}
   #jam-panel .chips .badge{background:var(--jam-green);color:#000;border-radius:999px;font-size:11px;font-weight:700;padding:0 6px;margin-left:6px}
   #jam-panel .chips button.on .badge{background:#000;color:#fff}
   #jam-panel .jam-title{font-size:13px;font-weight:700;color:#fff;margin-top:6px}

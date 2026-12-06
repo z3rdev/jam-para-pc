@@ -8,6 +8,7 @@ const { uidFromKey, legacyUid } = require('./auth');
 const accounts = require('./accounts');
 const storage = require('./storage');
 const match = require('./match');
+const enrich = require('./enrich');
 const fs = require('fs');
 const path = require('path');
 const { versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
@@ -634,7 +635,15 @@ function scheduleMatch(room) {
     }
     const skip = new Set(room.queue.map((q) => q.uri));
     if (room.playback.item) skip.add(room.playback.item.uri);
-    room.matchResult = match.compute(people, skip);
+    // Gêneros/parecidos que ainda não estão no cache chegam depois: recalcula (no máximo a cada 3 s).
+    const later = () => {
+      if (room.matchLater) return;
+      room.matchLater = setTimeout(() => {
+        room.matchLater = null;
+        scheduleMatch(room);
+      }, 3000);
+    };
+    room.matchResult = match.compute(people, skip, later);
     broadcast(room, { t: 'match', ...room.matchResult });
   }, 600);
 }
@@ -833,6 +842,7 @@ setInterval(() => {
       }
       if (rooms.size) console.log(`[db] ${rooms.size} sala(s) restaurada(s)`);
       await accounts.init();
+      await enrich.init();
     }
   } catch (e) {
     console.error('[db] falha ao conectar, seguindo só em memória:', e.message);

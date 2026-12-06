@@ -77,6 +77,14 @@ async function init() {
     });
     console.log('[db] tabela jam_sessions criada');
   }
+  if (!(await knex.schema.hasTable('jam_artist_cache'))) {
+    await knex.schema.createTable('jam_artist_cache', (t) => {
+      t.string('name_key', 160).primary(); // nome do artista normalizado
+      t.text('data').notNullable(); // JSON { genres, similar, at }
+      t.bigInteger('fetched_at').notNullable();
+    });
+    console.log('[db] tabela jam_artist_cache criada');
+  }
   // Conta de desenvolvimento (vê o Jam Sync Lab). Liga direto no banco: UPDATE jam_users SET is_dev = true WHERE username_lc = '...'
   if (!(await knex.schema.hasColumn('jam_users', 'is_dev'))) {
     await knex.schema.alterTable('jam_users', (t) => t.boolean('is_dev').notNullable().defaultTo(false));
@@ -173,6 +181,27 @@ async function updateUserAvatar(uid, avatar) {
   await knex('jam_users').where({ uid }).update({ avatar: avatar ? JSON.stringify(avatar) : null });
 }
 
+// ---------- cache de gêneros e artistas parecidos (Jam Match) ----------
+async function loadArtistInfo() {
+  if (!knex) return [];
+  const rows = await knex('jam_artist_cache');
+  const out = [];
+  for (const r of rows) {
+    try {
+      out.push({ key: r.name_key, data: JSON.parse(r.data) });
+    } catch {}
+  }
+  return out;
+}
+
+async function saveArtistInfo(key, data) {
+  if (!knex) return;
+  const row = { name_key: key.slice(0, 160), data: JSON.stringify(data), fetched_at: Date.now() };
+  const exists = await knex('jam_artist_cache').where({ name_key: row.name_key }).first('name_key');
+  if (exists) await knex('jam_artist_cache').where({ name_key: row.name_key }).update(row);
+  else await knex('jam_artist_cache').insert(row);
+}
+
 // Só os uids marcados como desenvolvimento (relido a cada minuto: mudar no banco vale sem deploy).
 async function loadDevUids() {
   if (!knex) return null;
@@ -211,6 +240,8 @@ module.exports = {
   updateUserAvatar,
   loadSessions,
   loadDevUids,
+  loadArtistInfo,
+  saveArtistInfo,
   insertSession,
   deleteSession,
 };

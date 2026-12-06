@@ -83,11 +83,12 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - Foto: a extensão corta e reduz para 160x160 JPEG; o servidor aceita até 40 KB, confere os bytes (JPG/PNG/WebP), guarda no MinIO (`avatars/<uid>/<v>.<ext>`, bucket `spotify-jam`, credenciais `S3_*` no `server/.env`) e serve em `GET /avatar/<uid>?v=<v>`. Membros levam `av` (versão da foto). Os testes forçam `S3_ENDPOINT=''` para nunca gravar no MinIO de verdade.
 
 **Jam Match (desde a 1.9.0)** — `server/src/match.js`, aba "Match" na extensão:
-- O gosto vem da **biblioteca local do Spotify** (`Spicetify.Platform.LibraryAPI`): até 400 músicas curtidas (`getTracks`) e 300 artistas seguidos (`getContents({filters:['1']})`). A Web API (`/me/top/...`) responde **429** com o token do app desktop, e `Spicetify.CosmosAsync` não existe nesta versão: não dependa deles. Sem gêneros por enquanto (só viriam pela Web API ou pelo Last.fm).
+- O gosto vem da **biblioteca local do Spotify** (`Spicetify.Platform.LibraryAPI`): até 400 músicas curtidas (`getTracks`) e 300 artistas seguidos (`getContents({filters:['1']})`). A Web API (`/me/top/...`) responde **429** com o token do app desktop, e `Spicetify.CosmosAsync` não existe nesta versão: não dependa deles. Gêneros e artistas parecidos vêm de APIs grátis no servidor (ver abaixo; o Last.fm virou pago).
 - A extensão manda `match:profile {tracks: [[id, nome, artistaId, artista, imagemId, ms]], artists: [[id, nome]]}` ao entrar na Jam (monta de novo a cada 6 h), ou `{off:true}`. Ligado por padrão; desliga em Ajustes ("Participar do Jam Match", `jam-pc:match`). O servidor aceita 1 perfil a cada 10 s por conexão.
 - `maxPayload` do WebSocket é 192 KB por causa do perfil; qualquer outra mensagem acima de 64 KB é descartada.
-- Perfis ficam só em memória, por sala (`room.matchProfiles`). `scheduleMatch()` recalcula 600 ms depois de mudar e manda `match {participants, pairs: [{a, b, pct, artists, tracks}], suggestions, roomPct}` para todos; quem entra recebe o último. Só sai o que é **em comum**, nunca a lista de ninguém.
-- Porcentagem: sobreposição normalizada (|A∩B| / √(|A|·|B|)) de artistas (65%) e músicas (35%), passada por `1 - e^(-12·x)`. Sugestões: músicas que 2+ pessoas curtem e, depois, músicas de artistas em comum (até 20, fora as da fila).
+- Perfis ficam só em memória, por sala (`room.matchProfiles`). `scheduleMatch()` recalcula 600 ms depois de mudar e manda `match {participants, pairs: [{a, b, pct, artists, tracks, genres, near}], suggestions, roomPct, roomGenres}` para todos; quem entra recebe o último. Só sai o que é **em comum**, nunca a lista de ninguém.
+- **Gêneros e artistas parecidos (desde a 1.10.0)** — `server/src/enrich.js`. Só o NOME do artista vai para fora. Cadeia: parecidos = Deezer `/artist/:id/related` → ListenBrainz labs `similar-artists` (via MBID do MusicBrainz, nome exato e score ≥95); gêneros = Deezer (gênero mais comum nos álbuns, já em português, ex. Samba/Pagode, Sertanejo) → TheAudioDB (chave pública `123`) → MusicBrainz `inc=genres`. Deezer sem chave, ~50 consultas/5 s (fila com 200 ms entre artistas); MusicBrainz/ListenBrainz 1 consulta/s com User-Agent `JamPC/1.0`. Enriquece os 40 artistas mais fortes de cada pessoa (`profile.top`). Cache em memória + tabela `jam_artist_cache` (name_key, data JSON, fetched_at) por 30 dias; falha por limite (429/503) tenta de novo em 3 dias. Quando chega dado novo o servidor recalcula a sala (no máximo a cada 5 s, `room.matchLater`). `JAM_ENRICH=0` desliga as consultas. Nos testes `setFetcherForTest()` troca a rede por um Deezer falso (cuidado: `sim.js` tem uma constante `URL`; use `globalThis.URL`).
+- Porcentagem: sobreposição normalizada (|A∩B| / √(|A|·|B|)). Sem gêneros conhecidos: artistas 65% + músicas 35%. Com gêneros/parecidos: artistas 55% + músicas 29% + gêneros (top 8 de cada) 6% + artistas parecidos 10% (`min(1, 2·sim)`). Tudo passa por `1 - e^(-12·x)`. `roomGenres` = gêneros que aparecem em 2+ pessoas. Sugestões: músicas que 2+ pessoas curtem e, depois, músicas de artistas em comum (até 20, fora as da fila).
 
 **Jam Sync Lab (desde a 1.9.0, só contas de desenvolvimento)**:
 - Conta dev = coluna `jam_users.is_dev` (criada sozinha ao subir). Para ligar: `UPDATE jam_users SET is_dev = true WHERE username_lc = 'fulano';` O servidor relê a cada 1 minuto (`refreshDevs()`), sem deploy, e avisa a conexão com `account {user: {..., dev: true}}`.
@@ -186,7 +187,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.9.0**, publicada em 05/12/2026 (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.10.0** pronta e não publicada (gêneros e artistas parecidos no Jam Match via Deezer/TheAudioDB/MusicBrainz/ListenBrainz; abas da coluna lateral quebram linha); publicada: **1.9.0**, em 05/12/2026 (Jam Match e Jam Sync Lab; junto foram as novidades da 1.8.0, que não chegou a ser publicada sozinha: contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 
@@ -267,6 +268,5 @@ O que funcionou nesta base:
 - Teste real com dois PCs (o dono e o amigo) na 1.6.0.
 - Ajuste manual de atraso por aparelho, caso o celular continue ~1 s fora.
 - Loader de auto-update da extensão (recusado por enquanto).
-- Jam Match com Last.fm (`artist.getTopTags` para gêneros, `artist.getSimilar` para artistas parecidos), com cache no Postgres. Precisa de chave de API do dono.
 - Contas: recuperar senha (hoje só com ajuda do dono), "sair de todos os PCs", trocar nome de usuário.
 - Assinar o EXE: SignPath (grátis para open source, com aprovação) ou Certum (pago).
