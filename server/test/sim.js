@@ -7,14 +7,18 @@ process.env.TRACK_START_LEAD_MS = '300';
 
 const assert = require('assert');
 const WebSocket = require('ws');
-const { server } = require('../src/index');
+const crypto = require('crypto');
+const { server, rooms, limits, createdByIp } = require('../src/index');
+const { uidFromKey } = require('../src/auth');
+const { Room } = require('../src/room');
 
 const URL = `ws://localhost:${process.env.PORT}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function client(name, skewMs = 0) {
   const ws = new WebSocket(URL);
-  const c = { ws, name, uid: name + '-uid', state: null, msgs: [], offset: 0, samples: [] };
+  const key = crypto.randomBytes(32).toString('base64url'); // a chave secreta do "PC" desta pessoa
+  const c = { ws, name, key, uid: uidFromKey(key), state: null, msgs: [], offset: 0, samples: [] };
   const localNow = () => Date.now() + skewMs; // relógio local desajustado de propósito
   c.localNow = localNow;
   ws.on('message', (d) => {
@@ -27,7 +31,8 @@ function client(name, skewMs = 0) {
       c.offset = c.samples.reduce((a, b) => (b.rtt < a.rtt ? b : a)).offset;
     }
   });
-  c.send = (m) => ws.send(JSON.stringify(m));
+  // Como a extensão: create/join/lobby levam a chave (o uid que vai junto é ignorado pelo servidor).
+  c.send = (m) => ws.send(JSON.stringify(['create', 'join', 'lobby'].includes(m.t) && !('key' in m) ? { key, ...m } : m));
   c.ready = new Promise((r) => ws.on('open', r));
   c.serverNow = () => localNow() + c.offset;
   return c;
@@ -300,6 +305,140 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert.deepStrictEqual(e.queue.map((q) => q.name), ['a', 'b']);
     assert.deepStrictEqual(e.history.map((q) => q.name), ['d', 'c']);
     console.log('fila e histórico sem repetidas ok');
+  }
+
+  // identidade: o uid vem da chave secreta; quem só sabe o uid de alguém não se passa por ele
+  {
+    const owner = host.state.saved.ownerUid === host.uid ? host : guest;
+    const eva = client('Eva');
+    await eva.ready;
+    eva.send({ t: 'join', code, uid: owner.uid, name: 'Eva' }); // tenta usar o uid do dono (visível na lista)
+    await sleep(80);
+    const you = eva.msgs.find((m) => m.t === 'joined').you;
+    assert.strictEqual(you, eva.uid, 'o uid é o da chave da Eva');
+    assert.notStrictEqual(you, owner.uid, 'mandar o uid de outra pessoa não adianta');
+    eva.send({ t: 'room:off' });
+    await sleep(50);
+    assert.strictEqual(host.state.active, true, 'Eva não desliga a Jam do dono');
+    assert(host.state.members.some((m) => m.uid === owner.uid && m.online), 'o dono não foi derrubado');
+    eva.send({ t: 'lobby', uid: owner.uid, codes: [] });
+    await sleep(50);
+    assert.strictEqual(eva.msgs.filter((m) => m.t === 'lobby').pop().rooms.length, 0, 'lobby não mostra Jams de outro uid');
+    const velho = client('Velho');
+    await velho.ready;
+    // extensão antiga, sem chave: só o uid
+    velho.ws.send(JSON.stringify({ t: 'join', code, uid: owner.uid, name: 'Velho' }));
+    await sleep(80);
+    assert(velho.msgs.some((m) => m.t === 'error' && m.code === 'update'), 'sem chave: pede para atualizar');
+    assert(!velho.msgs.some((m) => m.t === 'joined'), 'sem chave não entra');
+    velho.ws.close();
+    eva.ws.close();
+    console.log('identidade pela chave: uid falso e cliente sem chave recusados');
+
+    // migração: a Jam salva do uid antigo (antes da 1.7.0) passa para o uid novo na primeira entrada
+    const old = new Room('ANTIGA', 'legacy-uuid-0000-1111', {});
+    old.saved = { name: 'Antiga', ownerUid: 'legacy-uuid-0000-1111' };
+    old.active = false;
+    rooms.set(old.code, old);
+    const fred = client('Fred');
+    await fred.ready;
+    fred.send({ t: 'lobby', codes: [], legacyUid: 'legacy-uuid-0000-1111' });
+    await sleep(50);
+    assert.strictEqual(old.saved.ownerUid, fred.uid, 'dono migrado para o uid da chave');
+    assert.strictEqual(fred.msgs.filter((m) => m.t === 'lobby').pop().rooms[0].mine, true);
+    const gil = client('Gil');
+    await gil.ready;
+    gil.send({ t: 'lobby', codes: [], legacyUid: 'legacy-uuid-0000-1111' }); // depois de migrada, o uid antigo não vale mais
+    await sleep(50);
+    assert.strictEqual(old.saved.ownerUid, fred.uid, 'migração só acontece uma vez');
+    old.destroy();
+    rooms.delete(old.code);
+    fred.ws.close();
+    gil.ws.close();
+    console.log('migração da Jam salva do uid antigo ok');
+  }
+
+  // duração, metadados e recomendação: só quem pode controlar a reprodução
+  {
+    const ana = client('Ana2');
+    const bia = client('Bia2');
+    await Promise.all([ana.ready, bia.ready]);
+    ana.send({ t: 'create', name: 'Ana2' });
+    await sleep(80);
+    const c2 = ana.state.code;
+    bia.send({ t: 'join', code: c2, name: 'Bia2' });
+    await sleep(80);
+    ana.send({ t: 'settings', guestsControl: false });
+    ana.send({ t: 'queue:add', item: { uri: 'spotify:track:SEMDURACAO01', name: 'spotify:track:SEMDURACAO01' } });
+    await sleep(80);
+    const uri = ana.state.playback.item.uri;
+    assert.strictEqual(ana.state.playback.item.durationMs, 0);
+    bia.send({ t: 'duration', uri, ms: 2000 });
+    bia.send({ t: 'meta', uri, meta: { name: 'Nome falso', artists: 'X' } });
+    await sleep(80);
+    assert.strictEqual(ana.state.playback.item.durationMs, 0, 'convidado sem controle não muda a duração');
+    assert.strictEqual(ana.state.playback.item.name, uri, 'convidado sem controle não muda o nome');
+    ana.send({ t: 'duration', uri, ms: 180000 });
+    await sleep(80);
+    assert.strictEqual(ana.state.playback.item.durationMs, 180000, 'anfitrião completa a duração');
+    ana.send({ t: 'duration', uri, ms: 3000 });
+    await sleep(80);
+    assert.strictEqual(ana.state.playback.item.durationMs, 180000, 'duração conhecida não muda');
+    // fim da faixa, fila vazia: só quem controla emenda a recomendação
+    const room2 = rooms.get(c2);
+    room2.playback = { ...room2.playback, playing: false, positionMs: 180000, at: Date.now() };
+    bia.send({ t: 'autoplay', item: T('RECDABIA0001', 200000, 'Rec da Bia'), playing: true, pos: 100, at: Date.now() });
+    await sleep(80);
+    assert.strictEqual(room2.playback.item.uri, uri, 'convidado sem controle não escolhe a recomendação');
+    ana.send({ t: 'autoplay', item: T('RECDAANA0001', 200000, 'Rec da Ana'), playing: true, pos: 100, at: Date.now() });
+    await sleep(80);
+    assert.strictEqual(room2.playback.item.name, 'Rec da Ana', 'anfitrião emenda a recomendação');
+    bia.ws.close();
+    ana.ws.close();
+    await sleep(50);
+    console.log('duração, metadados e recomendação exigem controle ok');
+  }
+
+  // limite de criação de salas: total no servidor e por IP
+  {
+    createdByIp.clear();
+    const saved = { ...limits };
+    // tira as salas vazias dos testes anteriores (seriam despejadas e abririam espaço)
+    for (const r of [...rooms.values()]) if (!r.saved && ![...r.members.values()].some((m) => m.ws)) rooms.delete(r.code);
+    const filler = [];
+    for (let i = 0; rooms.size < 5; i++) {
+      const r = new Room('CHEIA' + i, 'x', {});
+      r.members.set('x', { uid: 'x', ws: { readyState: 3 } }); // alguém "online": não pode ser despejada
+      rooms.set(r.code, r);
+      filler.push(r);
+    }
+    limits.maxRooms = rooms.size;
+    const ze = client('Ze');
+    await ze.ready;
+    ze.send({ t: 'create', name: 'Ze' });
+    await sleep(80);
+    assert(ze.msgs.some((m) => m.t === 'error' && m.code === 'limit'), 'servidor cheio recusa sala nova');
+    assert(!ze.msgs.some((m) => m.t === 'joined'));
+    // uma sala comum vazia é despejada para abrir espaço
+    filler[0].members.clear();
+    ze.send({ t: 'create', name: 'Ze' });
+    await sleep(80);
+    assert(ze.msgs.some((m) => m.t === 'joined'), 'sala vazia despejada abre espaço');
+    assert(!rooms.has(filler[0].code));
+    for (const r of filler) rooms.delete(r.code);
+    limits.maxRooms = saved.maxRooms;
+    // por IP
+    limits.perIpHour = 3;
+    for (let i = 0; i < 3; i++) {
+      ze.send({ t: 'create', name: 'Ze' });
+      await sleep(60);
+    }
+    const errs = ze.msgs.filter((m) => m.t === 'error' && m.code === 'limit');
+    assert.strictEqual(errs.length, 2, 'depois de 3 salas na hora, o mesmo IP é recusado');
+    assert(/última hora/.test(errs[1].error));
+    Object.assign(limits, saved);
+    ze.ws.close();
+    console.log('limite de criação de salas (total e por IP) ok');
   }
 
   console.log('\nOK: todos os testes passaram');

@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const db = require('./db');
 const { Room } = require('./room');
+const { uidFromKey, legacyUid } = require('./auth');
 const fs = require('fs');
 const path = require('path');
 const { versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
@@ -12,9 +13,17 @@ const PORT = Number(process.env.PORT) || 8787;
 const HOST = (process.env.HOST || '').trim() || undefined; // ex.: 127.0.0.1 atrás do Caddy
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // sala vazia some depois de 6h
 const HOST_HANDOFF_MS = 60 * 1000; // host offline por 60s passa o controle
+// Limites de criação de salas (protege a memória do servidor contra quem cria salas sem parar).
+const limits = {
+  maxRooms: Number(process.env.MAX_ROOMS) || 1000, // total de salas guardadas (inclui Jams salvas)
+  perIpHour: Number(process.env.CREATE_PER_IP_HOUR) || 20, // salas novas por IP, por hora
+  perMin: Number(process.env.CREATE_PER_MIN) || 60, // salas novas no servidor todo, por minuto
+};
 
 const rooms = new Map(); // code -> Room
 const persistTimers = new Map();
+const createdGlobal = []; // instantes das últimas criações (todo o servidor)
+const createdByIp = new Map(); // ip -> instantes das criações da última hora
 
 // ---------- helpers ----------
 function makeCode() {
@@ -58,6 +67,56 @@ const hooks = {
 
 function getRoom(code) {
   return rooms.get(String(code || '').toUpperCase().trim());
+}
+
+// IP de quem conectou. Só confia no X-Forwarded-For quando a conexão vem de rede privada (o Nginx
+// Proxy Manager na rede do Docker); o último valor é o que o proxy acrescentou, o resto o cliente inventa.
+function clientIp(req) {
+  const remote = String((req && req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
+  const xff = req && req.headers && req.headers['x-forwarded-for'];
+  const privateNet = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd])/i.test(remote);
+  if (xff && privateNet) return String(xff).split(',').pop().trim() || remote;
+  return remote || 'desconhecido';
+}
+
+// Salas comuns vazias (ninguém online) somem antes das 6h quando o servidor está no limite.
+function evictEmptyRooms() {
+  for (const r of rooms.values()) {
+    if (r.saved || [...r.members.values()].some((m) => m.ws)) continue;
+    r.destroy();
+    rooms.delete(r.code);
+    db.deleteRoom(r.code).catch(() => {});
+    db.deleteMessages(r.code).catch(() => {});
+  }
+}
+
+// Pode criar mais uma sala? Devolve o motivo da recusa, ou null.
+function createRefused(ip) {
+  const t = Date.now();
+  while (createdGlobal.length && t - createdGlobal[0] > 60 * 1000) createdGlobal.shift();
+  const mine = (createdByIp.get(ip) || []).filter((x) => t - x < 60 * 60 * 1000);
+  createdByIp.set(ip, mine);
+  if (mine.length >= limits.perIpHour) return 'Você criou Jams demais na última hora. Espere um pouco ou entre numa Jam que já existe.';
+  if (createdGlobal.length >= limits.perMin) return 'Muitas Jams sendo criadas agora. Tente de novo em um minuto.';
+  if (rooms.size >= limits.maxRooms) evictEmptyRooms();
+  if (rooms.size >= limits.maxRooms) return 'O servidor da Jam está cheio agora. Tente de novo mais tarde.';
+  mine.push(t);
+  createdGlobal.push(t);
+  return null;
+}
+
+// Antes da 1.7.0 o uid era escolhido pelo cliente. Na primeira vez que o PC entra com chave, as
+// Jams salvas do uid antigo passam para o uid novo (depois disso o uid antigo não serve para nada).
+function migrateLegacyOwner(oldUid, uid) {
+  if (!oldUid || oldUid === uid) return;
+  for (const r of rooms.values()) {
+    if (!r.saved || r.saved.ownerUid !== oldUid) continue;
+    r.saved = { ...r.saved, ownerUid: uid };
+    if (r.hostUid === oldUid) r.hostUid = uid;
+    r.cohosts = r.cohosts.filter((u) => u !== oldUid);
+    r.changed();
+    console.log(`[auth] Jam salva ${r.code} migrada para o uid novo`);
+  }
 }
 
 // ---------- HTTP (health, convite, download da extensão) ----------
@@ -115,10 +174,10 @@ const server = http.createServer((req, res) => {
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
   ws.isAlive = true;
   ws.on('pong', () => (ws.isAlive = true));
-  ws.ctx = { uid: null, room: null, msgCount: 0, windowStart: Date.now() };
+  ws.ctx = { uid: null, room: null, msgCount: 0, windowStart: Date.now(), ip: clientIp(req) };
   // Conta para a extensão qual é a versão mais nova (ela mostra o aviso de atualização).
   send(ws, { t: 'hello', ext: versions().extension });
 
@@ -156,10 +215,18 @@ function handle(ws, msg) {
   if (msg.t === 'ping') return send(ws, { t: 'pong', c: msg.c, s: Date.now() });
 
   if (msg.t === 'create' || msg.t === 'join') {
-    const uid = String(msg.uid || '').slice(0, 64);
+    // A identidade vem da chave secreta do PC, nunca do uid que o cliente manda.
+    const uid = uidFromKey(msg.key);
     const name = String(msg.name || 'Convidado').slice(0, 40);
-    if (!uid) return send(ws, { t: 'error', error: 'uid obrigatório' });
+    if (!uid) {
+      return send(ws, { t: 'error', code: 'update', error: 'Atualize a Jam para PC: abra o instalador e clique em Atualizar.' });
+    }
+    migrateLegacyOwner(legacyUid(msg.legacyUid), uid);
     const rejoinSame = msg.t === 'join' && ctx.room && ctx.room === getRoom(msg.code);
+    if (msg.t === 'create') {
+      const refused = createRefused(ctx.ip);
+      if (refused) return send(ws, { t: 'error', code: 'limit', error: refused });
+    }
     if (ctx.room && !rejoinSame) leave(ws, true);
 
     let room;
@@ -210,7 +277,8 @@ function handle(ws, msg) {
 
   // Lista de Jams salvas: as do dono (uid) e as que a pessoa guardou (codes).
   if (msg.t === 'lobby') {
-    const uid = String(msg.uid || '').slice(0, 64);
+    const uid = uidFromKey(msg.key); // sem chave: só as Jams pelos códigos, nenhuma como "minha"
+    if (uid) migrateLegacyOwner(legacyUid(msg.legacyUid), uid);
     const codes = Array.isArray(msg.codes) ? msg.codes.slice(0, 50).map((c) => String(c).toUpperCase()) : [];
     const list = [];
     const missing = [];
@@ -249,10 +317,14 @@ function handle(ws, msg) {
       if (me) me.drift = Number.isFinite(msg.drift) ? Math.round(msg.drift) : null;
       return;
 
+    // Duração e metadados mudam a faixa de todo mundo (a duração decide quando a sala troca de
+    // música): só quem pode controlar a reprodução manda, e só para completar o que falta.
     case 'duration':
+      if (!room.canControl(ctx.uid)) return;
       return room.setDuration(msg.uri, msg.ms);
 
     case 'meta':
+      if (!room.canControl(ctx.uid)) return;
       return room.setMeta(msg.uri, msg.meta);
 
     case 'queue:add': {
@@ -281,7 +353,8 @@ function handle(ws, msg) {
       if (typeof msg.autoplay === 'boolean') room.settings.autoplay = msg.autoplay;
       return room.changed();
 
-    case 'autoplay':
+    case 'autoplay': // escolher a próxima música é controlar a reprodução
+      if (!room.canControl(ctx.uid)) return;
       room.autoplay(msg.item, { pos: msg.pos, at: msg.at }, !!msg.playing);
       return;
 
@@ -438,6 +511,8 @@ setInterval(() => {
     ws.isAlive = false;
     ws.ping();
   }
+  const t = Date.now();
+  for (const [ip, list] of createdByIp) if (!list.some((x) => t - x < 60 * 60 * 1000)) createdByIp.delete(ip);
 }, 15000);
 
 setInterval(() => {
@@ -501,4 +576,4 @@ setInterval(() => {
   server.listen(PORT, HOST, () => console.log(`Jam server ouvindo em ${HOST || ''}:${PORT}`));
 })();
 
-module.exports = { server, rooms };
+module.exports = { server, rooms, limits, createdByIp };

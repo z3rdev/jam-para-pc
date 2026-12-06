@@ -47,8 +47,9 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 
 **Cliente → servidor:**
 - **Sala:** `create`, `join`, `leave`, `resync`.
-  - `join` leva `{code, uid, name, device, synced, ver}`.
-  - `create` leva `ver` também (o `send()` acrescenta `ver` sozinho).
+  - `join` leva `{code, key, legacyUid?, name, device, synced, ver}`.
+  - `create` leva `key` e `ver` também (o `send()` acrescenta `key`, `legacyUid` e `ver` sozinho, e apaga `uid`).
+  - `lobby` também leva `key` (sem chave, só lista pelos códigos e nada aparece como "minha").
 - **Aparelho:** `away {device, synced}`, que diz se a pessoa está tocando em outro aparelho pelo Spotify Connect.
 - **Estado de reprodução:** `report`, `duration`, `meta`.
 - **Fila:** `queue:add`, `queue:remove`, `queue:move`.
@@ -63,7 +64,21 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
   - `chat`.
 
 **Servidor → cliente:**
-- **Conexão e sala:** `hello` (traz a versão publicada da extensão), `joined`, `state`, `members`, `left`, `kicked {reason, off?}`, `error {code}`, `ack`, `pong`.
+- **Conexão e sala:** `hello` (traz a versão publicada da extensão), `joined {code, you}`, `state`, `members`, `left`, `kicked {reason, off?}`, `error {code}`, `ack`, `pong`.
+  - Códigos de `error`: `notfound`, `off`, `kicked`, `update` (cliente sem chave, extensão antiga) e `limit` (limite de criação de salas).
+
+**Identidade (desde a 1.7.0)** — `server/src/auth.js`:
+- Cada PC guarda uma chave secreta aleatória (`jam-pc:key` no LocalStorage). O uid público é `'u' + sha256('jam-uid:' + chave)` em base64url, 24 caracteres. O servidor **nunca** aceita um uid mandado pelo cliente; sem chave válida, `create`/`join` recebem `error {code:'update'}`.
+- O cliente calcula o mesmo uid com `crypto.subtle` (`computeUid()`, antes de conectar) e guarda em `jam-pc:me`; o `joined.you` confirma.
+- Migração: o uid antigo (`jam-pc:uid`, escolhido pelo PC antes da 1.7.0) vai como `legacyUid`. Na primeira vez, `migrateLegacyOwner()` passa as Jams salvas daquele uid antigo para o uid novo. É "quem chegar primeiro": como o uid antigo aparecia na lista de pessoas, alguém que o tenha visto poderia reivindicar antes do dono. Por isso o deploy do servidor e a atualização do dono devem andar juntos.
+- Extensões 1.6.0 ou anteriores **não entram mais** depois deste servidor: precisam atualizar pelo instalador (que baixa o `jam.js` do servidor).
+
+**Permissões específicas:** `duration`, `meta` e `autoplay` exigem `canControl` (silencioso quando recusa). `setDuration` só completa uma duração que falta (1 s a 6 h) e nunca troca uma já conhecida. No cliente, o líder da recomendação (`autoplayLeader()`) é escolhido só entre quem pode controlar.
+
+**Limites de criação de salas** (`createRefused()` em `index.js`, ajustáveis por `.env` e pelo objeto `limits` nos testes):
+- `MAX_ROOMS` (1000) salas no total; no limite, salas comuns vazias são despejadas antes de recusar (`evictEmptyRooms()`).
+- `CREATE_PER_IP_HOUR` (20) por IP e `CREATE_PER_MIN` (60) no servidor todo.
+- O IP vem do último valor de `X-Forwarded-For` só quando a conexão chega de rede privada (o NPM no Docker); senão, do socket.
 - **Chat:** `chat`, `chat:history`.
 - **Lobby:**
   - `lobby` é a lista das Jams salvas, para quem está fora de uma Jam;
@@ -150,7 +165,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.6.0**, instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.7.0** (identidade por chave, permissões em duration/meta/autoplay, limite de salas), instalador **1.2.0**.
 
 ---
 
@@ -218,6 +233,7 @@ O que funcionou nesta base:
 - **APIs internas do Spotify** (`PlayerAPI._queue`, `PlaylistAPI`, `ConnectAPI`) mudam entre versões. Proteja sempre com `?.` e try/catch.
 - **Layout do site no celular:** use flex com `min-height:100dvh`, não grid com `place-items:center`, que estourava a largura.
 - **Nomes grandes na aba Pessoas:** as ações são **ícones** dentro do cartão da pessoa (`.pacts`), não botões com texto. "Remover" e "tornar anfitrião" pedem um segundo clique para confirmar.
+- **Confiar em uid do cliente:** era a falha crítica até a 1.6.0 (qualquer um virava dono de uma Jam salva só mandando o uid dele). Toda mensagem que define identidade usa `uidFromKey(msg.key)`; não volte a ler `msg.uid` para isso. `msg.uid` só aparece como **alvo** (`kick`, `role`, `transfer`).
 - **Heredoc no Bash com `\n` em Python** quebrou edições antes. Para editar código, prefira a ferramenta de edição de arquivo.
 
 ---

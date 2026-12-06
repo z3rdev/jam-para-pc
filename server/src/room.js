@@ -312,12 +312,13 @@ class Room {
     this.changed();
   }
 
-  // O cliente informa a duração real quando a faixa veio sem metadado.
+  // O cliente informa a duração real quando a faixa veio sem metadado. Só completa o que falta:
+  // uma duração já conhecida não muda (senão alguém encurtava a música de todo mundo).
   setDuration(uri, ms) {
     const p = this.playback;
     const d = Math.round(Number(ms));
-    if (!p.item || p.item.uri !== uri || !Number.isFinite(d) || d <= 0) return;
-    if (p.item.durationMs === d) return;
+    if (!p.item || p.item.uri !== uri || !Number.isFinite(d) || d < 1000 || d > 6 * 60 * 60 * 1000) return;
+    if (p.item.durationMs) return;
     p.item.durationMs = d;
     this.changed();
   }

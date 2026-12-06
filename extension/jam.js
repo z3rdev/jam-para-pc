@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.6.0
+// VERSION: 1.7.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.6.0';
+  const JAM_VERSION = '1.7.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -113,15 +113,40 @@
     set savedJams(v) {
       LS.set(KEY('saved'), JSON.stringify(v.slice(0, 30)));
     },
-    get uid() {
-      let u = LS.get(KEY('uid'));
-      if (!u) {
-        u = (crypto.randomUUID && crypto.randomUUID()) || String(Math.random()).slice(2) + Date.now();
-        LS.set(KEY('uid'), u);
+    // Chave secreta deste PC: prova para o servidor quem é você. Nunca aparece para os outros.
+    get key() {
+      let k = LS.get(KEY('key')) || '';
+      if (!/^[A-Za-z0-9_-]{32,128}$/.test(k)) {
+        const b = new Uint8Array(32);
+        crypto.getRandomValues(b);
+        k = b64url(b);
+        LS.set(KEY('key'), k);
       }
-      return u;
+      return k;
+    },
+    // uid público, derivado da chave (o servidor confirma no "joined").
+    get uid() {
+      return LS.get(KEY('me')) || '';
+    },
+    set uid(v) {
+      LS.set(KEY('me'), v || '');
+    },
+    // uid de antes da 1.7.0 (escolhido pelo próprio PC): só serve para o servidor passar as Jams salvas dele para o uid novo.
+    get legacyUid() {
+      return LS.get(KEY('uid')) || '';
     },
   };
+
+  function b64url(bytes) {
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  // Mesmo cálculo do servidor (server/src/auth.js): 'u' + sha256('jam-uid:' + chave) em base64url, 24 caracteres.
+  async function computeUid() {
+    try {
+      const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('jam-uid:' + cfg.key));
+      cfg.uid = 'u' + b64url(new Uint8Array(d)).slice(0, 24);
+    } catch {}
+  }
 
   // ---------------- estado ----------------
   const S = {
@@ -164,11 +189,11 @@
     if (Date.now() - off.at > 12 * 3600e3) return;
     notify(`Jam: "${j.name}" foi ligada de novo, entrando`);
     S.wantRoom = j.code;
-    send({ t: 'join', code: j.code, uid: cfg.uid, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
+    send({ t: 'join', code: j.code, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
   }
 
   function requestLobby() {
-    send({ t: 'lobby', uid: cfg.uid, codes: cfg.savedJams.map((j) => j.code) });
+    send({ t: 'lobby', codes: cfg.savedJams.map((j) => j.code) });
   }
   function rememberJam(code, name) {
     const list = cfg.savedJams.filter((j) => j.code !== code);
@@ -237,7 +262,7 @@
       S.reconnectDelay = 1000;
       S.clockSamples = [];
       burstClockSync();
-      if (S.wantRoom) send({ t: 'join', code: S.wantRoom, uid: cfg.uid, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
+      if (S.wantRoom) send({ t: 'join', code: S.wantRoom, name: myName(), device: S.device || null, synced: !!(S.device && !S.remote) });
       requestLobby();
       render();
     };
@@ -262,6 +287,11 @@
 
   function send(msg) {
     if (msg.t === 'join' || msg.t === 'create') msg.ver = JAM_VERSION; // os outros veem quem está desatualizado
+    if (msg.t === 'join' || msg.t === 'create' || msg.t === 'lobby') {
+      msg.key = cfg.key; // o servidor tira o uid daqui
+      if (cfg.legacyUid) msg.legacyUid = cfg.legacyUid;
+      delete msg.uid;
+    }
     if (S.ws && S.ws.readyState === 1) {
       S.ws.send(JSON.stringify(msg));
       return true;
@@ -316,6 +346,7 @@
           S.unread = 0;
           S.saving = false;
         }
+        if (msg.you) cfg.uid = msg.you; // o servidor confirma o uid tirado da chave
         S.wantRoom = msg.code;
         cfg.lastRoom = msg.code;
         cfg.offRoom = ''; // entrou numa Jam: esquece a que estava esperando religar
@@ -408,7 +439,7 @@
         return;
       case 'error':
         notify('Jam: ' + msg.error, true);
-        if (msg.code === 'notfound' || msg.code === 'off' || msg.code === 'kicked' || msg.error === 'Sala não encontrada') {
+        if (msg.code === 'notfound' || msg.code === 'off' || msg.code === 'kicked' || msg.code === 'update' || msg.error === 'Sala não encontrada') {
           S.wantRoom = '';
           cfg.lastRoom = '';
           render();
@@ -508,7 +539,10 @@
   const autoplayOn = () => !!S.room && (S.room.settings || {}).autoplay !== false;
   function autoplayLeader() {
     const ms = (S.room && S.room.members) || [];
-    const ok = (m) => m.online && (!m.device || m.synced);
+    // O servidor só aceita a recomendação de quem pode controlar a reprodução.
+    const r = S.room || {};
+    const ctl = (u) => u === r.hostUid || (r.cohosts || []).includes(u) || !!perms().control;
+    const ok = (m) => m.online && (!m.device || m.synced) && ctl(m.uid);
     const l = ms.find((m) => m.uid === S.room.hostUid && ok(m)) || ms.find(ok);
     return !!l && l.uid === cfg.uid;
   }
@@ -1780,7 +1814,7 @@
         cfg.name = val('#jam-name').trim() || cfg.name;
         S.wantRoom = code;
         tab = 'queue';
-        return send({ t: 'join', code, uid: cfg.uid, name: myName() });
+        return send({ t: 'join', code, name: myName() });
       }
       case 'forget': {
         const code = el.closest('[data-code]').dataset.code;
@@ -1823,14 +1857,14 @@
       case 'create':
         cfg.name = val('#jam-name').trim();
         if (!S.connected) return notify('Jam: sem conexão com o servidor', true);
-        return send({ t: 'create', uid: cfg.uid, name: myName() });
+        return send({ t: 'create', name: myName() });
       case 'join': {
         cfg.name = val('#jam-name').trim() || cfg.name;
         const code = val('#jam-code').trim().toUpperCase();
         if (!code) return;
         S.wantRoom = code;
         if (!S.connected) return notify('Jam: sem conexão, vou entrar assim que conectar');
-        return send({ t: 'join', code, uid: cfg.uid, name: myName() });
+        return send({ t: 'join', code, name: myName() });
       }
       case 'server': {
         const v = val('#jam-server').trim();
@@ -1842,7 +1876,7 @@
       }
       case 'savename':
         cfg.name = val('#jam-name').trim();
-        if (S.room) send({ t: 'join', code: S.room.code, uid: cfg.uid, name: myName() });
+        if (S.room) send({ t: 'join', code: S.room.code, name: myName() });
         return notify('Jam: nome salvo');
       case 'leave':
         send({ t: 'leave' });
@@ -1992,7 +2026,7 @@
       return notify(`Jam: você já está na Jam ${code}`);
     }
     S.wantRoom = code;
-    if (S.connected) send({ t: 'join', code, uid: cfg.uid, name: myName() });
+    if (S.connected) send({ t: 'join', code, name: myName() });
     else notify(`Jam: conectando para entrar na Jam ${code}…`);
     render();
   }
@@ -2005,5 +2039,5 @@
     checkInvite(H.location);
   })();
 
-  connect();
+  computeUid().finally(connect);
 })();
