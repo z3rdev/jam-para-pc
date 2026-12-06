@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.13.0
+// VERSION: 1.14.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.13.0';
+  const JAM_VERSION = '1.14.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -184,7 +184,10 @@
     loadingUri: null,
     loadingSince: 0,
     lastSeekAt: 0,
-    seekLatency: 80, // ms aprendidos: quanto o seek "chega atrasado"
+    // ms aprendidos: quanto o seek "chega atrasado". Fica guardado no PC: abrir o Spotify não volta para 80.
+    seekLatency: Math.max(0, Math.min(600, Number(Spicetify.LocalStorage.get('jam-pc:seekLatency')) || 80)),
+    // O mesmo para começar a tocar a partir do pause (seek parado + play): é outro atraso, bem menor.
+    startLatency: Math.max(0, Math.min(400, Number(Spicetify.LocalStorage.get('jam-pc:startLatency')) || 50)),
     remoteLatency: 250, // o mesmo, quando o som sai em outro aparelho (comando vai pela internet)
     device: null, // nome do aparelho do Spotify Connect que está tocando (null = este PC)
     startTimer: null,
@@ -330,7 +333,11 @@
         return;
       }
       if (msg.t === 'state') jlog('recebido', { t: 'state', playback: pbInfo(msg.state && msg.state.playback), queue: msg.state && (msg.state.queue || []).length });
-      else if (!['pong', 'lab', 'chat:history', 'chat', 'match', 'lobby', 'lobby:update'].includes(msg.t)) jlog('recebido', msg);
+      else if (msg.t === 'members') {
+        const k = JSON.stringify((msg.members || []).map(({ drift, ...m }) => m)); // o drift muda a cada 2 s: não conta
+        if (k !== S.lastMembersLog) jlog('recebido', msg);
+        S.lastMembersLog = k;
+      } else if (!['pong', 'lab', 'chat:history', 'chat', 'match', 'lobby', 'lobby:update'].includes(msg.t)) jlog('recebido', msg);
       onMessage(msg);
     };
   }
@@ -603,6 +610,16 @@
     S.pendingSeekCheck = { target: ms, at: Date.now() };
     P.seek(Math.max(0, Math.round(ms)));
   }
+  // Começa a tocar a partir do pause no ponto certo. Usa a latência de começar (não a do seek com a música
+  // tocando) e aprende com o resultado.
+  function startFromPause(pos) {
+    jlog('começar do pause', { pos: Math.round(pos), startLat: Math.round(startLat()) });
+    localSeek(pos + startLat());
+    S.pendingSeekCheck = null; // não ensina a latência do seek
+    localPlay();
+    S.pendingStartCheck = { at: Date.now() };
+    markResume();
+  }
   function localLoad(uri) {
     if (!playerReady()) return; // Spotify ainda abrindo: tenta no próximo ciclo
     jlog('carregar música', { uri });
@@ -687,12 +704,14 @@
   }
 
   const lat = () => (S.device ? S.remoteLatency : S.seekLatency);
+  const startLat = () => (S.device ? S.remoteLatency : S.startLatency);
   const markResume = () => {
     if (S.device) S.resumeCheck = { at: Date.now(), left: 2 };
   };
   const DRIFT_TOLERANCE = 120; // ms: abaixo disso não mexe (seek tem custo audível)
   const SEEK_COOLDOWN = 2000;
   const FINE_TOLERANCE = 35; // ms: erro pequeno e estável que vale um ajuste fino
+  const AUDIBLE_DRIFT = 80; // ms: acima disso já dá para perceber (faixa verde do Lab); corrige em ~3 s
 
   // Spotify Connect: com a mesma conta tocando no celular/TV, o player deste PC passa a controlar
   // aquele aparelho. Com "sincronizar em outro aparelho" ligado, a Jam segue mandando nele daqui
@@ -736,7 +755,6 @@
   function applySync(fromState) {
     if (!inJam() || S.remote) return;
     const p = S.room.playback;
-    clearTimeout(S.startTimer);
 
     if (!p.item) {
       S.wasPlaying = false;
@@ -780,7 +798,10 @@
         return;
       }
       const loadingStale = Date.now() - S.loadingSince > 6000;
-      if (S.loadingUri !== p.item.uri || loadingStale) localLoad(p.item.uri);
+      if (S.loadingUri !== p.item.uri || loadingStale) {
+        localLoad(p.item.uri);
+        if (p.playing && expected < -150) holdUntilStart(p);
+      }
       return;
     }
     S.loadingUri = null;
@@ -805,18 +826,30 @@
 
     // Início agendado no futuro: fica parado no ponto certo e dispara exatamente na hora.
     if (expected < 0) {
+      const startKey = `${p.item.id}|${p.at}|${p.positionMs}`;
+      if (S.startDone === startKey) return; // este início já disparou (o timer sai 40 ms antes)
+      const freshLoad = Date.now() - (S.loadingSince || 0) < 4000;
       // Já tocando esta faixa (ex.: alguém pulou para outro ponto): sem pause/play, só acerta na hora.
-      if (P.isPlaying() && -expected < 1500) {
-        S.startTimer = setTimeout(() => localSeek(Math.max(0, expectedPosition()) + lat()), Math.max(0, -expected - 40));
-        return;
+      // Música recém-carregada: fica parada no ponto certo até a hora.
+      const rolling = P.isPlaying() && -expected < 1500 && !freshLoad;
+      if (!rolling) {
+        S.wasPlaying = false;
+        if (P.isPlaying()) localPause();
+        if (Math.abs(progress() - p.positionMs) > 300) localSeek(p.positionMs);
       }
-      S.wasPlaying = false;
-      if (P.isPlaying()) localPause();
-      if (Math.abs(progress() - p.positionMs) > 300) localSeek(p.positionMs);
+      // Um timer por início. Os ciclos seguintes não o cancelam (antes cancelavam a cada 500 ms e, se um
+      // ciclo seguisse outro caminho, o início se perdia e a música entrava ~1 s atrasada). Na hora ele
+      // confere se a sala ainda é a mesma.
+      if (S.startTimerKey === startKey) return;
+      clearTimeout(S.startTimer);
+      S.startTimerKey = startKey;
       S.startTimer = setTimeout(() => {
-        localSeek(Math.max(0, expectedPosition()) + lat());
-        localPlay();
-        markResume();
+        S.startTimerKey = null;
+        const r = inJam() && !S.remote && S.room.playback;
+        if (!r || !r.playing || !r.item || `${r.item.id}|${r.at}|${r.positionMs}` !== startKey || currentUri() !== r.item.uri) return; // a sala mudou: o laço decide
+        S.startDone = startKey;
+        if (P.isPlaying()) localSeek(Math.max(0, expectedPosition()) + lat());
+        else startFromPause(Math.max(0, expectedPosition()));
       }, Math.max(0, -expected - 40));
       return;
     }
@@ -868,9 +901,7 @@
         return;
       }
       if (ourIntent(true, 1500)) return; // acabou de mandar tocar: dá tempo do player reagir
-      localSeek(expected + lat());
-      localPlay();
-      markResume();
+      startFromPause(expected);
       return;
     }
     S.wasPlaying = true;
@@ -899,11 +930,23 @@
       return;
     }
 
+    // Mede o resultado do último começo a partir do pause (startFromPause).
+    if (S.pendingStartCheck && Date.now() - S.pendingStartCheck.at > 1200) {
+      if (!S.device) {
+        S.startLatency = Math.max(0, Math.min(400, S.startLatency - drift * 0.5));
+        LS.set(KEY('startLatency'), String(Math.round(S.startLatency)));
+      }
+      S.pendingStartCheck = null;
+    }
+
     // Mede o resultado do último seek para aprender a latência do seek deste PC.
     if (S.pendingSeekCheck && Date.now() - S.pendingSeekCheck.at > (S.device ? 1700 : 1200)) {
       const err = -drift; // positivo = ficamos atrás
       if (S.device) S.remoteLatency = Math.max(0, Math.min(1500, S.remoteLatency + err * 0.5));
-      else S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
+      else {
+        S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
+        LS.set(KEY('seekLatency'), String(Math.round(S.seekLatency)));
+      }
       S.pendingSeekCheck = null;
     }
 
@@ -930,11 +973,33 @@
     } else if (!S.device && Math.abs(drift) > FINE_TOLERANCE) {
       // Erro pequeno mas constante: corrige uma vez, com calma, já usando a latência aprendida.
       S.smallDriftTicks = (S.smallDriftTicks || 0) + 1;
-      if (S.smallDriftTicks >= 8 && Date.now() - S.lastSeekAt > 15000) {
+      const audible = Math.abs(drift) > AUDIBLE_DRIFT;
+      if (S.smallDriftTicks >= (audible ? 6 : 8) && Date.now() - S.lastSeekAt > (audible ? 5000 : 15000)) {
         localSeek(expected + lat());
         S.smallDriftTicks = 0;
       }
     } else S.smallDriftTicks = 0;
+  }
+
+  // O Spotify começa a tocar a música assim que ela carrega. Se a sala marcou o início para daqui a pouco,
+  // pausa logo que ela começar (confere a cada 40 ms), senão a pessoa ouve ~1 s e a música recomeça.
+  function holdUntilStart(p) {
+    const id = p.item.id;
+    const startAt = p.at;
+    const until = Date.now() + 4000;
+    clearInterval(S.holdTimer);
+    S.holdTimer = setInterval(() => {
+      const r = S.room && S.room.playback;
+      if (!inJam() || S.remote || !r || !r.item || r.item.id !== id || r.at !== startAt || !r.playing || Date.now() > until || serverNow() > startAt - 120) {
+        clearInterval(S.holdTimer);
+        return;
+      }
+      if (currentUri() === r.item.uri && P.isPlaying()) {
+        clearInterval(S.holdTimer);
+        jlog('segura o início', { faltamMs: Math.round(startAt - serverNow()), pos: Math.round(progress()) });
+        localPause();
+      }
+    }, 40);
   }
 
   // Loop de correção.
