@@ -243,7 +243,7 @@ O que funcionou nesta base:
 - **Layout do site no celular:** use flex com `min-height:100dvh`, não grid com `place-items:center`, que estourava a largura.
 - **Nomes grandes na aba Pessoas:** as ações são **ícones** dentro do cartão da pessoa (`.pacts`), não botões com texto. "Remover" e "tornar anfitrião" pedem um segundo clique para confirmar.
 - **Confiar em uid do cliente:** era a falha crítica até a 1.6.0 (qualquer um virava dono de uma Jam salva só mandando o uid dele). Toda mensagem que define identidade usa `uidFromKey(msg.key)`; não volte a ler `msg.uid` para isso. `msg.uid` só aparece como **alvo** (`kick`, `role`, `transfer`).
-- **Dois botões "Jam" na barra de cima:** o custom app `jam-pc` já ganha um botão do próprio Spicetify. O `Spicetify.Topbar.Button` da extensão só é criado quando o custom app **não** está instalado (`hasPage()`). A aba "Jam" na coluna da Fila continua existindo sempre.
+- **Dois botões "Jam" na barra de cima:** o custom app `jam-pc` já ganha um botão do próprio Spicetify. O `Spicetify.Topbar.Button` da extensão só é criado quando o custom app **não** está instalado (`hasPage()`). A aba "Jam" na coluna da Fila continua existindo sempre. O menu da foto de perfil tem o item "Jam" (`Spicetify.Menu.Item`), que chama `openJam()`: abre a coluna da Fila já na aba Jam.
 - **`render()` restaura o valor dos inputs** depois de redesenhar: campos `type=file` ficam de fora (atribuir valor a eles lança erro).
 - **Heredoc no Bash com `\n` em Python** quebrou edições antes. Para editar código, prefira a ferramenta de edição de arquivo.
 

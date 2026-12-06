@@ -1430,6 +1430,21 @@
     },
   };
 
+  // Item "Jam" no menu da foto de perfil (o mesmo de "Experimental features"): abre a coluna da Fila já na aba Jam.
+  (function addProfileMenuItem(tries = 0) {
+    try {
+      if (!Spicetify.Menu || !Spicetify.Menu.Item) throw new Error('sem Menu');
+      new Spicetify.Menu.Item('Jam', false, (self) => {
+        try {
+          if (self && self.setState) self.setState(false); // não fica "marcado" no menu
+        } catch {}
+        openJam();
+      }, ICON).register();
+    } catch {
+      if (tries < 40) setTimeout(() => addProfileMenuItem(tries + 1), 500);
+    }
+  })();
+
   // Com o custom app instalado, o próprio Spicetify já põe um botão "Jam" na barra de cima (abre /jam-pc).
   // O botão da extensão só aparece sem o custom app; senão ficavam dois botões iguais lado a lado.
   if (!hasPage()) {
