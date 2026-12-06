@@ -77,6 +77,11 @@ async function init() {
     });
     console.log('[db] tabela jam_sessions criada');
   }
+  // Conta de desenvolvimento (vê o Jam Sync Lab). Liga direto no banco: UPDATE jam_users SET is_dev = true WHERE username_lc = '...'
+  if (!(await knex.schema.hasColumn('jam_users', 'is_dev'))) {
+    await knex.schema.alterTable('jam_users', (t) => t.boolean('is_dev').notNullable().defaultTo(false));
+    console.log('[db] coluna jam_users.is_dev criada');
+  }
   console.log(`[db] conectado (${client}) em ${process.env.DB_HOST}/${process.env.DB_NAME}`);
   return true;
 }
@@ -147,7 +152,7 @@ async function loadUsers() {
     try {
       avatar = r.avatar ? JSON.parse(r.avatar) : null;
     } catch {}
-    return { uid: r.uid, username: r.username, passHash: r.pass_hash, avatar, createdAt: Number(r.created_at) };
+    return { uid: r.uid, username: r.username, passHash: r.pass_hash, avatar, createdAt: Number(r.created_at), isDev: !!r.is_dev };
   });
 }
 
@@ -166,6 +171,13 @@ async function insertUser(u) {
 async function updateUserAvatar(uid, avatar) {
   if (!knex) return;
   await knex('jam_users').where({ uid }).update({ avatar: avatar ? JSON.stringify(avatar) : null });
+}
+
+// Só os uids marcados como desenvolvimento (relido a cada minuto: mudar no banco vale sem deploy).
+async function loadDevUids() {
+  if (!knex) return null;
+  const rows = await knex('jam_users').where({ is_dev: true }).select('uid');
+  return new Set(rows.map((r) => r.uid));
 }
 
 async function loadSessions(maxAgeMs) {
@@ -198,6 +210,7 @@ module.exports = {
   insertUser,
   updateUserAvatar,
   loadSessions,
+  loadDevUids,
   insertSession,
   deleteSession,
 };

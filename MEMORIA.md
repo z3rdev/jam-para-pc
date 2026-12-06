@@ -82,6 +82,18 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - Convidado sem conta com o nome de uma conta vira `"<nome> (convidado)"` (`guestName`).
 - Foto: a extensão corta e reduz para 160x160 JPEG; o servidor aceita até 40 KB, confere os bytes (JPG/PNG/WebP), guarda no MinIO (`avatars/<uid>/<v>.<ext>`, bucket `spotify-jam`, credenciais `S3_*` no `server/.env`) e serve em `GET /avatar/<uid>?v=<v>`. Membros levam `av` (versão da foto). Os testes forçam `S3_ENDPOINT=''` para nunca gravar no MinIO de verdade.
 
+**Jam Match (desde a 1.9.0)** — `server/src/match.js`, aba "Match" na extensão:
+- O gosto vem da **biblioteca local do Spotify** (`Spicetify.Platform.LibraryAPI`): até 400 músicas curtidas (`getTracks`) e 300 artistas seguidos (`getContents({filters:['1']})`). A Web API (`/me/top/...`) responde **429** com o token do app desktop, e `Spicetify.CosmosAsync` não existe nesta versão: não dependa deles. Sem gêneros por enquanto (só viriam pela Web API ou pelo Last.fm).
+- A extensão manda `match:profile {tracks: [[id, nome, artistaId, artista, imagemId, ms]], artists: [[id, nome]]}` ao entrar na Jam (monta de novo a cada 6 h), ou `{off:true}`. Ligado por padrão; desliga em Ajustes ("Participar do Jam Match", `jam-pc:match`). O servidor aceita 1 perfil a cada 10 s por conexão.
+- `maxPayload` do WebSocket é 192 KB por causa do perfil; qualquer outra mensagem acima de 64 KB é descartada.
+- Perfis ficam só em memória, por sala (`room.matchProfiles`). `scheduleMatch()` recalcula 600 ms depois de mudar e manda `match {participants, pairs: [{a, b, pct, artists, tracks}], suggestions, roomPct}` para todos; quem entra recebe o último. Só sai o que é **em comum**, nunca a lista de ninguém.
+- Porcentagem: sobreposição normalizada (|A∩B| / √(|A|·|B|)) de artistas (65%) e músicas (35%), passada por `1 - e^(-12·x)`. Sugestões: músicas que 2+ pessoas curtem e, depois, músicas de artistas em comum (até 20, fora as da fila).
+
+**Jam Sync Lab (desde a 1.9.0, só contas de desenvolvimento)**:
+- Conta dev = coluna `jam_users.is_dev` (criada sozinha ao subir). Para ligar: `UPDATE jam_users SET is_dev = true WHERE username_lc = 'fulano';` O servidor relê a cada 1 minuto (`refreshDevs()`), sem deploy, e avisa a conexão com `account {user: {..., dev: true}}`.
+- A cada 2 s o `report` leva `lab {rtt, jitter, offset, precision, seekLat, seeks, remote}` (`labMetrics()`). O servidor limita os números (`cleanLab`), guarda 90 pontos por membro (3 min) e manda `lab {server: {loopLag, conns, rooms, uptime, mem}, members: [{cur, hist}]}` **só** para membros dev online.
+- A aba "Lab" só aparece com `S.account.dev`; gráficos em SVG próprio (`spark()`), sem biblioteca.
+
 **Permissões específicas:** `duration`, `meta` e `autoplay` exigem `canControl` (silencioso quando recusa). `setDuration` só completa uma duração que falta (1 s a 6 h) e nunca troca uma já conhecida. No cliente, o líder da recomendação (`autoplayLeader()`) é escolhido só entre quem pode controlar.
 
 **Limites de criação de salas** (`createRefused()` em `index.js`, ajustáveis por `.env` e pelo objeto `limits` nos testes):
@@ -174,7 +186,7 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Instalador:** `version` em `installer/src-tauri/Cargo.toml`. Mude só quando o instalador mudar; compile com `cd installer; npm run build`.
 - **Para trocar a versão pelo PowerShell** sem estragar a codificação, use `-replace` e grave com `Set-Content -Encoding utf8NoBOM -NoNewline`.
 
-**Estado atual (dez/2026):** extensão **1.8.0** (contas opcionais com usuário/senha e foto; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
+**Estado atual (dez/2026):** extensão **1.9.0** (Jam Match e Jam Sync Lab; a 1.8.0, ainda não publicada, trouxe contas opcionais com usuário/senha e foto, botão Jam único e item no menu do perfil; 1.7.0 trouxe identidade por chave, permissões em duration/meta/autoplay e limite de salas), instalador **1.2.0**.
 
 ---
 
@@ -209,7 +221,7 @@ spicetify --bypass-admin -q refresh -e
 
 ---
 
-## 7. Teste no Spotify de verdade (para correções de sincronia)
+## 7. Teste no Spotify de verdade (sincronia e telas novas)
 
 O que funcionou nesta base:
 
@@ -226,7 +238,8 @@ O que funcionou nesta base:
 
    Esses scripts são descartáveis: deixe-os na pasta temporária, fora do repo.
 3. Para cenários com celular: peça ao dono para mudar o som para o iPhone, pausar ou pular, e meça do lado do PC. Rode a medição em segundo plano **antes** de pedir a ação, porque ele precisa de alguns segundos.
-4. **No fim, sempre reabra o Spotify normalmente, sem a porta de depuração.**
+4. Para telas novas: suba um servidor local em memória (`DB_CLIENT= S3_ENDPOINT= PORT=8787 HOST=127.0.0.1 node src/index.js`), aponte a extensão com `Spicetify.LocalStorage.set('jam-pc:server','ws://127.0.0.1:8787')` + `location.reload()` e navegue com `Spicetify.Platform.History.push('/jam-pc')`. Para o Match, um cliente Node simulado entra na Jam com um perfil. Cuidado: pôr música na fila vazia começa a tocar no Spotify do dono.
+5. **No fim, sempre:** devolva `jam-pc:server` para produção, limpe `jam-pc:token`/`jam-pc:room`, reinstale o `jam.js` publicado (`git show <commit publicado>:extension/jam.js`) e reabra o Spotify normalmente, sem a porta de depuração.
 
 ---
 
@@ -254,5 +267,6 @@ O que funcionou nesta base:
 - Teste real com dois PCs (o dono e o amigo) na 1.6.0.
 - Ajuste manual de atraso por aparelho, caso o celular continue ~1 s fora.
 - Loader de auto-update da extensão (recusado por enquanto).
+- Jam Match com Last.fm (`artist.getTopTags` para gêneros, `artist.getSimilar` para artistas parecidos), com cache no Postgres. Precisa de chave de API do dono.
 - Contas: recuperar senha (hoje só com ajuda do dono), "sair de todos os PCs", trocar nome de usuário.
 - Assinar o EXE: SignPath (grátis para open source, com aprovação) ou Certum (pago).

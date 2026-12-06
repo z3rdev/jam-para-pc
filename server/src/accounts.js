@@ -80,6 +80,7 @@ async function register(username, password) {
     passHash: await hashPassword(password),
     avatar: null,
     createdAt: Date.now(),
+    isDev: false,
   };
   if (byName.has(username.toLowerCase())) return { code: 'taken', error: 'Esse nome de usuário já tem dono. Escolha outro.' };
   add(user);
@@ -147,7 +148,27 @@ async function setAvatar(user, data) {
   return { user };
 }
 
-const publicUser = (u) => (u ? { uid: u.uid, username: u.username, av: u.avatar ? u.avatar.v : null } : null);
+const publicUser = (u) => (u ? { uid: u.uid, username: u.username, av: u.avatar ? u.avatar.v : null, ...(u.isDev ? { dev: true } : {}) } : null);
+
+// Relê do banco quem é conta de desenvolvimento. Devolve as contas que mudaram (para avisar quem está conectado).
+async function refreshDevs() {
+  const devs = await db.loadDevUids();
+  if (!devs) return [];
+  const changed = [];
+  for (const u of byUid.values()) {
+    const on = devs.has(u.uid);
+    if (!!u.isDev !== on) {
+      u.isDev = on;
+      changed.push(u);
+    }
+  }
+  return changed;
+}
+// Só para os testes (sem banco): marca uma conta como desenvolvimento.
+function setDevForTest(uid, on) {
+  const u = byUid.get(uid);
+  if (u) u.isDev = !!on;
+}
 const byUidGet = (uid) => byUid.get(uid) || null;
 
-module.exports = { init, register, login, logout, userFromToken, guestName, setAvatar, publicUser, byUid: byUidGet, validUsername };
+module.exports = { init, register, login, logout, userFromToken, guestName, setAvatar, publicUser, byUid: byUidGet, validUsername, refreshDevs, setDevForTest };

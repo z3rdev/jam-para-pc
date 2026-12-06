@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.8.0
+// VERSION: 1.9.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.8.0';
+  const JAM_VERSION = '1.9.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -131,6 +131,13 @@
     set uid(v) {
       LS.set(KEY('me'), v || '');
     },
+    // Jam Match: ligado por padrão; quem não quiser desliga nos Ajustes.
+    get matchOn() {
+      return LS.get(KEY('match')) !== '0';
+    },
+    set matchOn(v) {
+      LS.set(KEY('match'), v ? '1' : '0');
+    },
     // Sessão da conta (opcional). Vazio = sem conta, a identidade é a chave do PC.
     get token() {
       return LS.get(KEY('token')) || '';
@@ -157,7 +164,10 @@
 
   // ---------------- estado ----------------
   const S = {
-    account: null, // { uid, username, av } quando entrou na conta
+    account: null, // { uid, username, av, dev? } quando entrou na conta
+    match: null, // último resultado do Jam Match vindo do servidor
+    lab: null, // métricas do Jam Sync Lab (só contas de desenvolvimento recebem)
+    seekCount: 0, // seeks de correção desde que a extensão abriu (Lab)
     authMode: null, // null | 'login' | 'register': formulário de conta aberto
     authBusy: false,
     authErr: '',
@@ -360,6 +370,7 @@
           S.saving = false;
         }
         if (msg.you) cfg.uid = msg.you; // o servidor confirma o uid tirado da chave
+        setTimeout(sendMatchProfile, 800); // Jam Match: manda o perfil da biblioteca
         S.wantRoom = msg.code;
         cfg.lastRoom = msg.code;
         cfg.offRoom = ''; // entrou numa Jam: esquece a que estava esperando religar
@@ -463,6 +474,14 @@
           render();
         }
         return;
+      case 'match':
+        S.match = msg;
+        if (tab === 'match') render();
+        return;
+      case 'lab':
+        S.lab = msg;
+        if (tab === 'lab') render();
+        return;
       case 'account':
         if (msg.token) cfg.token = msg.token;
         if (!msg.user) cfg.token = '';
@@ -541,6 +560,7 @@
     P.pause();
   }
   function localSeek(ms) {
+    S.seekCount++;
     guard();
     S.lastSeekAt = Date.now();
     S.pendingSeekCheck = { target: ms, at: Date.now() };
@@ -887,9 +907,165 @@
     if (detectUserSeek()) return;
     if (Date.now() < (S.awaitSeekUntil || 0)) return; // pulo da pessoa enviado: espera a sala responder
     applySync(false);
-    if (S.drift != null) send({ t: 'report', drift: S.drift });
+    if (S.drift != null) {
+      // A cada 4 ciclos (2 s) vão também as métricas do Jam Sync Lab.
+      S.reportTick = ((S.reportTick || 0) + 1) % 4;
+      send(S.reportTick === 0 ? { t: 'report', drift: S.drift, lab: labMetrics() } : { t: 'report', drift: S.drift });
+    }
     renderSyncBadge();
   }, 500);
+
+  // Métricas para o Jam Sync Lab: RTT, jitter (desvio padrão do RTT), precisão do relógio etc.
+  function labMetrics() {
+    const rtts = S.clockSamples.map((x) => x.rtt);
+    const avg = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : 0;
+    const jitter = rtts.length > 1 ? Math.sqrt(rtts.reduce((a, b) => a + (b - avg) * (b - avg), 0) / rtts.length) : 0;
+    return { rtt: S.rtt, jitter, offset: S.clockOffset, precision: S.rtt / 2, seekLat: lat(), seeks: S.seekCount, remote: !!S.device };
+  }
+
+  // ---------------- Jam Match ----------------
+  // O gosto vem da biblioteca do próprio Spotify (músicas curtidas e artistas seguidos). A Web API de
+  // "Top" responde 429 no app desktop, então não dá para depender dela.
+  async function buildMatchProfile() {
+    const L = Spicetify.Platform && Spicetify.Platform.LibraryAPI;
+    if (!L) return null;
+    const id = (u) => String(u || '').split(':')[2] || '';
+    const img = (t) => {
+      const u = (t.album && t.album.images && t.album.images[0] && t.album.images[0].url) || '';
+      const m = u.match(/(?:image:|\/image\/)([a-f0-9]{40})/);
+      return m ? m[1] : '';
+    };
+    const tr = await L.getTracks({ limit: 400, offset: 0 }).catch(() => ({ items: [] }));
+    const ar = await L.getContents({ filters: ['1'], limit: 300, offset: 0 }).catch(() => ({ items: [] }));
+    const tracks = (tr.items || [])
+      .filter((t) => /^spotify:track:/.test(t.uri))
+      .map((t) => {
+        const a = (t.artists && t.artists[0]) || {};
+        return [id(t.uri), t.name || '', id(a.uri), a.name || '', img(t), (t.duration && t.duration.milliseconds) || 0];
+      });
+    const artists = (ar.items || []).filter((a) => a.type === 'artist').map((a) => [id(a.uri), a.name || '']);
+    return tracks.length || artists.length ? { tracks, artists } : null;
+  }
+  async function sendMatchProfile() {
+    if (!inJam()) return;
+    if (!cfg.matchOn) return send({ t: 'match:profile', off: true });
+    try {
+      // A biblioteca muda pouco: monta uma vez a cada 6 h.
+      if (!S.matchProfile || Date.now() - S.matchProfileAt > 6 * 3600e3) {
+        S.matchProfile = await buildMatchProfile();
+        S.matchProfileAt = Date.now();
+      }
+      if (S.matchProfile && inJam()) send({ t: 'match:profile', ...S.matchProfile });
+    } catch {}
+  }
+
+  function matchHtml() {
+    const r = S.room;
+    const me = cfg.uid;
+    const memb = (uid) => (r.members || []).find((m) => m.uid === uid) || { uid, name: 'Alguém' };
+    if (!cfg.matchOn) {
+      return `<h3>Jam Match</h3><p class="muted">Você desligou o Jam Match. Ligue de novo para ver com quem da Jam seu gosto combina e as músicas que vocês curtem em comum.</p>
+        <button class="b s" data-a="matchon" style="margin-top:8px">Ligar o Jam Match</button>`;
+    }
+    const M = S.match;
+    if (!M || (M.participants || []).length < 2) {
+      return `<h3>Jam Match</h3><p class="muted">Compara as músicas curtidas e os artistas que cada pessoa segue no Spotify e mostra a compatibilidade e as músicas em comum. Aparece quando houver pelo menos duas pessoas na Jam com o Match ligado.</p>`;
+    }
+    const bar = (pct) =>
+      `<div class="mbar"><span style="width:${Math.max(2, pct)}%;background:${pct >= 60 ? 'var(--jam-green)' : pct >= 30 ? '#f5c518' : '#777'}"></span></div>`;
+    const mine = M.pairs.filter((p) => p.a === me || p.b === me).sort((x, y) => y.pct - x.pct);
+    const others = M.pairs.filter((p) => p.a !== me && p.b !== me).sort((x, y) => y.pct - x.pct);
+    const pairRow = (p, solo) => {
+      const ua = memb(p.a);
+      const ub = memb(p.b);
+      const other = p.a === me ? ub : ua;
+      const who = solo ? `${avatar(other.name, other.uid, other.av)}<div class="t"><div class="n">${esc(other.name)}</div>` : `${avatar(ua.name, ua.uid, ua.av)}<div class="t"><div class="n">${esc(ua.name)} e ${esc(ub.name)}</div>`;
+      const what = [p.artists.length ? `Curtem ${esc(p.artists.join(', '))}` : '', p.tracks ? `${p.tracks} música(s) curtida(s) em comum` : ''].filter(Boolean).join(' · ');
+      return `<div class="row match">${who}${bar(p.pct)}<div class="muted small">${what || 'Ainda nada em comum'}</div></div><b class="mpct">${p.pct}%</b></div>`;
+    };
+    const sug = (M.suggestions || []).filter((x) => !r.queue.some((q) => q.uri === x.uri) && !(r.playback.item && r.playback.item.uri === x.uri));
+    return `<div class="mhead"><div><h3 style="margin:0">Jam Match</h3><div class="muted small">${M.participants.length} pessoas comparadas</div></div>${
+      M.roomPct != null ? `<div class="mroom"><b>${M.roomPct}%</b><span class="muted small">a Jam combina</span></div>` : ''
+    }</div>
+      ${mine.length ? `<h3>Você e…</h3>${mine.map((p) => pairRow(p, true)).join('')}` : ''}
+      ${others.length ? `<h3>${mine.length ? 'Os outros' : 'Quem combina'}</h3>${others.slice(0, 10).map((p) => pairRow(p, false)).join('')}` : ''}
+      <h3>Músicas em comum</h3>${
+        sug.length
+          ? sug
+              .map(
+                (x, i) => `<div class="row" data-mi="${i}"><img src="${esc(x.image)}" onerror="this.style.visibility='hidden'"><div class="t"><div class="n">${esc(x.name)}</div><div class="muted">${esc(x.artists)} · ${
+                  x.reason === 'curtida por' ? `curtida por ${esc(x.likedBy.join(', '))}` : 'de um artista que vocês curtem'
+                }</div></div>${can('add') ? `<div class="acts">${ib('matchadd', IC.plus, 'Adicionar à fila da Jam')}</div>` : ''}</div>`
+              )
+              .join('')
+          : '<p class="muted">Nada em comum ainda. Curtam mais músicas no Spotify!</p>'
+      }`;
+  }
+
+  // ---------------- Jam Sync Lab (contas de desenvolvimento) ----------------
+  function spark(vals, color, opts = {}) {
+    const w = 280;
+    const h = 56;
+    const v = vals.map((x) => (x == null ? null : +x));
+    const nums = v.filter((x) => x != null);
+    if (nums.length < 2) return `<div class="muted small" style="height:${h}px;display:flex;align-items:center">Coletando…</div>`;
+    let lo = Math.min(...nums, opts.zero ? 0 : Infinity);
+    let hi = Math.max(...nums, opts.zero ? 0 : -Infinity);
+    if (hi - lo < 1) hi = lo + 1;
+    const X = (i) => (i / (v.length - 1)) * w;
+    const Y = (x) => h - 4 - ((x - lo) / (hi - lo)) * (h - 8);
+    let d = '';
+    v.forEach((x, i) => {
+      if (x == null) return;
+      d += `${d && v[i - 1] != null ? 'L' : 'M'}${X(i).toFixed(1)},${Y(x).toFixed(1)}`;
+    });
+    const band = opts.band ? `<rect x="0" y="${Y(Math.min(hi, opts.band)).toFixed(1)}" width="${w}" height="${Math.max(0, Y(Math.max(lo, -opts.band)) - Y(Math.min(hi, opts.band))).toFixed(1)}" fill="#1db95422"/>` : '';
+    const zero = opts.zero && lo < 0 && hi > 0 ? `<line x1="0" x2="${w}" y1="${Y(0).toFixed(1)}" y2="${Y(0).toFixed(1)}" stroke="#555" stroke-dasharray="3 3"/>` : '';
+    return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${band}${zero}<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>
+      <div class="sax muted small"><span>${Math.round(lo)} ms</span><span>${Math.round(hi)} ms</span></div>`;
+  }
+  function labHtml() {
+    const L = S.lab;
+    if (!L) return `<h3>Jam Sync Lab</h3><p class="muted">Esperando as primeiras métricas do servidor (chegam a cada 2 s)…</p>`;
+    const f = (x, u = ' ms') => (x == null ? '—' : `${Math.round(x)}${u}`);
+    const sv = L.server || {};
+    const cards = L.members
+      .map((m) => {
+        const c = m.cur || {};
+        const hist = m.hist || [];
+        const drifts = hist.map((x) => x.drift).filter((x) => x != null);
+        const inTol = drifts.length ? Math.round((100 * drifts.filter((x) => Math.abs(x) <= 80).length) / drifts.length) : null;
+        const absAvg = drifts.length ? drifts.reduce((a, b) => a + Math.abs(b), 0) / drifts.length : null;
+        const q = inTol == null ? '—' : inTol >= 90 ? 'Ótima' : inTol >= 70 ? 'Boa' : inTol >= 40 ? 'Instável' : 'Ruim';
+        return `<div class="card lab">
+          <div class="lt"><b>${esc(m.name)}</b><span class="muted small">${esc(m.device ? 'tocando em ' + m.device : 'neste PC')} · v${esc(m.ver || '?')}</span></div>
+          <div class="kpis">
+            <div><span class="muted small">RTT</span><b>${f(c.rtt)}</b></div>
+            <div><span class="muted small">Jitter</span><b>${f(c.jitter)}</b></div>
+            <div><span class="muted small">Precisão do relógio</span><b>±${f(c.precision)}</b></div>
+            <div><span class="muted small">Relógio vs servidor</span><b>${c.offset == null ? '—' : (c.offset > 0 ? '+' : '') + Math.round(c.offset) + ' ms'}</b></div>
+            <div><span class="muted small">Atraso do seek</span><b>${f(c.seekLat)}</b></div>
+            <div><span class="muted small">Seeks de correção</span><b>${c.seeks == null ? '—' : c.seeks}</b></div>
+            <div><span class="muted small">Erro médio</span><b>${f(absAvg)}</b></div>
+            <div><span class="muted small">Sincronia (≤80 ms)</span><b>${inTol == null ? '—' : inTol + '% · ' + q}</b></div>
+          </div>
+          <div class="lg"><span class="muted small">Erro de sincronia (faixa verde = ±80 ms)</span>${spark(hist.map((x) => x.drift), '#1ed760', { zero: true, band: 80 })}</div>
+          <div class="lg"><span class="muted small">Latência (RTT)</span>${spark(hist.map((x) => x.rtt), '#509bf5', { zero: true })}</div>
+          <div class="lg"><span class="muted small">Jitter</span>${spark(hist.map((x) => x.jitter), '#f573a0', { zero: true })}</div>
+        </div>`;
+      })
+      .join('');
+    return `<h3>Jam Sync Lab <span class="tag">dev</span></h3>
+      <p class="muted small">Últimos 3 minutos, um ponto a cada 2 s. Só contas de desenvolvimento veem esta aba.</p>
+      <div class="card lab"><div class="kpis">
+        <div><span class="muted small">Atraso do loop do servidor</span><b>${f(sv.loopLag)}</b></div>
+        <div><span class="muted small">Conexões</span><b>${sv.conns ?? '—'}</b></div>
+        <div><span class="muted small">Salas</span><b>${sv.rooms ?? '—'}</b></div>
+        <div><span class="muted small">Memória</span><b>${sv.mem ?? '—'} MB</b></div>
+        <div><span class="muted small">No ar há</span><b>${sv.uptime != null ? Math.floor(sv.uptime / 3600) + ' h ' + Math.floor((sv.uptime % 3600) / 60) + ' min' : '—'}</b></div>
+      </div></div>
+      ${cards}`;
+  }
 
   // ---------------- ações locais viram comandos da sala ----------------
   function detectUserSeek() {
@@ -1219,6 +1395,21 @@
   #jam-panel .vf{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;border-radius:50%;background:var(--jam-green);color:#000;font-size:10px;font-weight:900;margin-left:5px;vertical-align:1px}
   #jam-panel .acct{display:flex;align-items:center;gap:12px}
   #jam-panel .acct .avatar{width:48px;height:48px;font-size:20px}
+  #jam-panel .mhead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:4px 0 4px}
+  #jam-panel .mroom{display:flex;flex-direction:column;align-items:flex-end}
+  #jam-panel .mroom b{font-size:28px;line-height:1;color:var(--jam-green)}
+  #jam-panel .row.match .t{flex:1;min-width:0}
+  #jam-panel .mbar{height:6px;border-radius:3px;background:#3a3a3a;margin:6px 0 4px;overflow:hidden}
+  #jam-panel .mbar span{display:block;height:100%;border-radius:3px}
+  #jam-panel .mpct{font-size:18px;min-width:52px;text-align:right}
+  #jam-panel .card.lab{margin-top:12px}
+  #jam-panel .lab .lt{display:flex;flex-direction:column;margin-bottom:8px}
+  #jam-panel .kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
+  #jam-panel .kpis div{display:flex;flex-direction:column;gap:2px}
+  #jam-panel .kpis b{font-size:15px}
+  #jam-panel .lg{margin-top:12px}
+  #jam-panel svg.spark{display:block;width:100%;height:56px;background:#1a1a1a;border-radius:6px;margin-top:4px}
+  #jam-panel .sax{display:flex;justify-content:space-between;margin-top:2px}
   #jam-panel .autherr{color:#f15e6c;font-size:13px;margin:8px 0 0}
   #jam-panel .tag{font-size:11px;font-weight:700;color:#000;background:var(--jam-green);border-radius:4px;padding:1px 6px;margin-left:6px;vertical-align:1px}
   #jam-panel details{margin-top:24px}
@@ -1285,6 +1476,7 @@
     next: svg('M11.5 2h2v12h-2zM2.5 2.5v11l8-5.5z'),
     up: svg('M8 3.5l5 6H3z'),
     down: svg('M8 12.5l-5-6h10z'),
+    plus: svg('M7.25 1.5h1.5v5.75h5.75v1.5H8.75v5.75h-1.5V8.75H1.5v-1.5h5.75z'),
     close: svg('M3.5 2.1 8 6.6l4.5-4.5 1.4 1.4L9.4 8l4.5 4.5-1.4 1.4L8 9.4l-4.5 4.5-1.4-1.4L6.6 8 2.1 3.5z'),
     leave: svg('M2 2h7v2H4v8h5v2H2zM10.5 4.5 14 8l-3.5 3.5V9H6V7h4.5z'),
     shield: svg('M8 1 2.5 3.2v4.3c0 3.3 2.3 6.1 5.5 7.5 3.2-1.4 5.5-4.2 5.5-7.5V3.2zm0 1.6 4 1.6v3.3c0 2.5-1.6 4.7-4 5.9-2.4-1.2-4-3.4-4-5.9V4.2z'),
@@ -1761,6 +1953,10 @@
                   : 'O anfitrião desligou adicionar músicas para convidados.'
               }</p>`
         }`;
+    } else if (tab === 'match') {
+      content = matchHtml();
+    } else if (tab === 'lab' && S.account && S.account.dev) {
+      content = labHtml();
     } else if (tab === 'history') {
       // mais recente primeiro, cada música uma vez só
       const seen = new Set();
@@ -1849,6 +2045,10 @@
                <p class="muted small" style="margin-top:6px">Se deixar de salvar, ela vira uma Jam comum e some depois de 6 h vazia.</p>`
             : ''
         }
+        <h3>Jam Match</h3>
+        <label class="perm"><span><b>Participar do Jam Match</b><span class="muted small">Compara suas músicas curtidas e os artistas que você segue com os da Jam. Os outros veem só a porcentagem e o que vocês têm em comum, nunca a sua lista inteira.</span></span><input type="checkbox" class="sw" id="jam-match" ${
+          cfg.matchOn ? 'checked' : ''
+        }></label>
         <h3>Outro aparelho</h3>
         <label class="perm"><span><b>Sincronizar quando tocar em outro aparelho</b><span class="muted small">Se o som estiver saindo no celular ou na TV (Spotify Connect), este PC continua mandando na música e mantém a Jam junta. Desligado: a Jam para de mexer até você tocar pelo PC de novo.</span></span><input type="checkbox" class="sw" id="jam-syncremote" ${
           cfg.syncRemote ? 'checked' : ''
@@ -1895,6 +2095,8 @@
           <button class="${tab === 'chat' ? 'on' : ''}" data-tab="chat">Chat${S.unread && tab !== 'chat' ? `<span class="badge">${S.unread}</span>` : ''}</button>
           <button class="${tab === 'people' ? 'on' : ''}" data-tab="people">Pessoas</button>
           <button class="${tab === 'history' ? 'on' : ''}" data-tab="history">Histórico</button>
+          <button class="${tab === 'match' ? 'on' : ''}" data-tab="match">Match</button>
+          ${S.account && S.account.dev ? `<button class="${tab === 'lab' ? 'on' : ''}" data-tab="lab">Lab</button>` : ''}
           <button class="${tab === 'settings' ? 'on' : ''}" data-tab="settings">Ajustes</button>
         </div>
         ${content}
@@ -1956,6 +2158,18 @@
         const f = panel.querySelector('#jam-photo');
         if (f) f.click();
         return;
+      }
+      case 'matchon':
+        cfg.matchOn = true;
+        sendMatchProfile();
+        return render();
+      case 'matchadd': {
+        const i = Number(el.closest('[data-mi]') && el.closest('[data-mi]').dataset.mi);
+        const r = S.room;
+        const sug = ((S.match && S.match.suggestions) || []).filter((x) => !r.queue.some((q) => q.uri === x.uri) && !(r.playback.item && r.playback.item.uri === x.uri));
+        const x = sug[i];
+        if (!x) return;
+        return send({ t: 'queue:add', item: { uri: x.uri, name: x.name, artists: x.artists, image: x.image, durationMs: x.durationMs } });
       }
       case 'nophoto':
         return send({ t: 'account:avatar', remove: true });
@@ -2160,6 +2374,11 @@
     if (e.target.id === 'jam-syncremote') {
       cfg.syncRemote = e.target.checked;
       checkDevice(true);
+    }
+    if (e.target.id === 'jam-match') {
+      cfg.matchOn = e.target.checked;
+      sendMatchProfile();
+      render();
     }
     if (e.target.id === 'jam-autoplay') send({ t: 'settings', autoplay: e.target.checked });
     if (e.target.id === 'jam-guests') send({ t: 'settings', guestsControl: e.target.checked });

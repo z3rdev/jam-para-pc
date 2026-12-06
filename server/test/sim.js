@@ -9,7 +9,7 @@ process.env.TRACK_START_LEAD_MS = '300';
 const assert = require('assert');
 const WebSocket = require('ws');
 const crypto = require('crypto');
-const { server, rooms, limits, createdByIp, authByIp } = require('../src/index');
+const { server, rooms, limits, createdByIp, authByIp, accounts } = require('../src/index');
 const { uidFromKey } = require('../src/auth');
 const { Room } = require('../src/room');
 
@@ -548,6 +548,80 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     authByIp.clear();
     for (const c of [pc1, pc2, pc3, intruso]) c.ws.close();
     console.log('contas: criar, nome único, outro PC, token, foto, sair e limite de tentativas ok');
+  }
+
+  // Jam Match: compatibilidade e músicas em comum, só com o que é em comum
+  {
+    authByIp.clear();
+    const last = (c, t) => c.msgs.filter((m) => m.t === t).pop();
+    const id = (n) => ('T' + String(n).padStart(21, '0')).slice(0, 22);
+    const art = (n) => ('A' + String(n).padStart(21, '0')).slice(0, 22);
+    const tr = (n, a, name) => [id(n), name || 'Faixa ' + n, art(a), 'Artista ' + a, '', 200000];
+    const lia = client('Lia');
+    const max = client('Max');
+    const nao = client('Nao');
+    await Promise.all([lia.ready, max.ready, nao.ready]);
+    lia.send({ t: 'create', name: 'Lia' });
+    await sleep(80);
+    const mc = lia.state.code;
+    max.send({ t: 'join', code: mc, name: 'Max' });
+    nao.send({ t: 'join', code: mc, name: 'Nao' });
+    await sleep(80);
+    // Lia e Max: 3 músicas e 2 artistas em comum; Nao: nada em comum
+    lia.send({ t: 'match:profile', tracks: [tr(1, 1, 'Comum 1'), tr(2, 1, 'Comum 2'), tr(3, 2, 'Comum 3'), tr(4, 3, 'Só da Lia'), tr(5, 1, 'Do artista 1')], artists: [[art(1), 'Artista 1'], [art(2), 'Artista 2']] });
+    max.send({ t: 'match:profile', tracks: [tr(1, 1), tr(2, 1), tr(3, 2), tr(6, 4, 'Só do Max')], artists: [[art(1), 'Artista 1'], [art(2), 'Artista 2'], [art(4), 'Artista 4']] });
+    nao.send({ t: 'match:profile', tracks: [tr(90, 90), tr(91, 91)], artists: [[art(90), 'Artista 90']] });
+    await sleep(900);
+    const m1 = last(lia, 'match');
+    assert(m1, 'todo mundo recebe o resultado do Match');
+    const lm = m1.pairs.find((p) => [p.a, p.b].includes(lia.uid) && [p.a, p.b].includes(max.uid));
+    const ln = m1.pairs.find((p) => [p.a, p.b].includes(lia.uid) && [p.a, p.b].includes(nao.uid));
+    assert(lm.pct > 60, 'Lia e Max são bem compatíveis: ' + lm.pct);
+    assert.strictEqual(ln.pct, 0, 'Lia e Nao não têm nada em comum');
+    assert.deepStrictEqual(lm.artists.slice().sort(), ['Artista 1', 'Artista 2']);
+    assert.strictEqual(lm.tracks, 3);
+    const names = m1.suggestions.map((x) => x.name);
+    assert(['Comum 1', 'Comum 2', 'Comum 3'].every((n) => names.includes(n)), 'as curtidas em comum vêm primeiro');
+    assert(names.includes('Do artista 1'), 'depois, músicas de artistas em comum');
+    assert(!names.includes('Só da Lia') && !names.includes('Só do Max'), 'o que só um curte e não é de artista em comum fica de fora');
+    assert(m1.suggestions[0].likedBy.length === 2 && m1.suggestions[0].uri.startsWith('spotify:track:'));
+    assert(!JSON.stringify(m1).includes('Artista 90'), 'a biblioteca de ninguém vaza: só o que é em comum');
+    // sair do Match tira a pessoa
+    nao.send({ t: 'match:profile', off: true });
+    await sleep(900);
+    const m2 = last(lia, 'match');
+    assert(!m2.participants.includes(nao.uid), 'quem desliga sai do Match');
+    assert.strictEqual(m2.pairs.length, 1);
+    // quem entra depois já recebe o último resultado
+    const zoe = client('Zoe');
+    await zoe.ready;
+    zoe.send({ t: 'join', code: mc, name: 'Zoe' });
+    await sleep(100);
+    assert(last(zoe, 'match'), 'quem entra recebe o Match na hora');
+    console.log(`Jam Match: Lia e Max ${lm.pct}%, Lia e Nao ${ln.pct}%, ${m1.suggestions.length} sugestões ok`);
+
+    // Jam Sync Lab: só conta de desenvolvimento recebe
+    lia.send({ t: 'account:register', username: 'lia_dev', password: 'senha-forte-lia', key: lia.key });
+    max.send({ t: 'account:register', username: 'max_comum', password: 'senha-forte-max', key: max.key });
+    await sleep(400);
+    const liaUid = last(lia, 'account').user.uid;
+    accounts.setDevForTest(liaUid, true);
+    lia.send({ t: 'report', drift: 12, lab: { rtt: 40, jitter: 5, offset: -300, precision: 20, seekLat: 90, seeks: 3, remote: false } });
+    max.send({ t: 'report', drift: -30, lab: { rtt: 'x', jitter: 1e12 } });
+    await sleep(4300);
+    const lab = last(lia, 'lab');
+    assert(lab, 'conta dev recebe o Lab');
+    const ml = lab.members.find((m) => m.uid === liaUid);
+    assert.strictEqual(ml.cur.rtt, 40);
+    assert(ml.hist.length >= 1 && ml.hist[ml.hist.length - 1].rtt === 40, 'histórico para os gráficos');
+    const mx = lab.members.find((m) => m.name === 'max_comum');
+    assert.strictEqual(mx.cur.rtt, null, 'número inválido vira null');
+    assert.strictEqual(mx.cur.jitter, 60000, 'número absurdo é limitado');
+    assert(lab.server && Number.isFinite(lab.server.loopLag));
+    assert(!max.msgs.some((m) => m.t === 'lab'), 'conta comum não recebe o Lab');
+    assert(!nao.msgs.some((m) => m.t === 'lab'), 'convidado sem conta não recebe o Lab');
+    for (const c of [lia, max, nao, zoe]) c.ws.close();
+    console.log('Jam Sync Lab: só a conta de desenvolvimento recebe as métricas ok');
   }
 
   console.log('\nOK: todos os testes passaram');

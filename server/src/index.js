@@ -7,6 +7,7 @@ const { Room } = require('./room');
 const { uidFromKey, legacyUid } = require('./auth');
 const accounts = require('./accounts');
 const storage = require('./storage');
+const match = require('./match');
 const fs = require('fs');
 const path = require('path');
 const { versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
@@ -204,7 +205,8 @@ const server = http.createServer((req, res) => {
 });
 
 // ---------- WebSocket ----------
-const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+// 192 KB por causa do perfil do Jam Match (até 400 músicas); qualquer outra mensagem acima de 64 KB é descartada.
+const wss = new WebSocketServer({ server, maxPayload: 192 * 1024 });
 
 wss.on('connection', (ws, req) => {
   ws.isAlive = true;
@@ -229,6 +231,7 @@ wss.on('connection', (ws, req) => {
     } catch {
       return;
     }
+    if (raw.length > 64 * 1024 && (!msg || msg.t !== 'match:profile')) return;
     try {
       handle(ws, msg);
     } catch (e) {
@@ -314,6 +317,7 @@ function handle(ws, msg) {
     ctx.room = room;
     send(ws, { t: 'joined', code: room.code, you: uid });
     send(ws, { t: 'chat:history', messages: room.chat });
+    if (room.matchResult) send(ws, { t: 'match', ...room.matchResult });
     room.changed();
     notifyWatchers(room); // liga (dono entrou) ou muda quantas pessoas estão nela
     return;
@@ -368,7 +372,19 @@ function handle(ws, msg) {
 
     case 'report': // o cliente informa seu erro de sincronia, só para exibir
       if (me) me.drift = Number.isFinite(msg.drift) ? Math.round(msg.drift) : null;
+      if (me && msg.lab && typeof msg.lab === 'object') me.lab = cleanLab(msg.lab); // métricas para o Jam Sync Lab
       return;
+
+    case 'match:profile': { // Jam Match: perfil da biblioteca desta pessoa (ou off: sai do Match)
+      if (!room.matchProfiles) room.matchProfiles = new Map();
+      const t = Date.now();
+      if (!msg.off && t - (ctx.lastProfile || 0) < 10000) return; // no máximo 1 perfil a cada 10 s
+      ctx.lastProfile = t;
+      const prof = msg.off ? null : match.cleanProfile(msg);
+      if (prof) room.matchProfiles.set(ctx.uid, prof);
+      else room.matchProfiles.delete(ctx.uid);
+      return scheduleMatch(room);
+    }
 
     // Duração e metadados mudam a faixa de todo mundo (a duração decide quando a sala troca de
     // música): só quem pode controlar a reprodução manda, e só para completar o que falta.
@@ -416,6 +432,8 @@ function handle(ws, msg) {
       if (room.saved && room.saved.ownerUid === msg.uid) return denied(ws, 'O dono da Jam salva não pode ser removido');
       const m = room.members.get(msg.uid);
       room.members.delete(msg.uid);
+      if (room.matchProfiles) room.matchProfiles.delete(msg.uid);
+      scheduleMatch(room);
       room.setCohost(msg.uid, false);
       if (!room.kicked) room.kicked = new Map();
       room.kicked.set(msg.uid, Date.now() + 10 * 60 * 1000);
@@ -592,11 +610,54 @@ function rebind(ws, newUid, account, guestName) {
   if (room.hostUid === ctx.uid) room.hostUid = newUid;
   if (room.cohosts.includes(ctx.uid)) room.cohosts = room.cohosts.map((u) => (u === ctx.uid ? newUid : u));
   if (room.saved && room.saved.ownerUid === newUid) room.hostUid = newUid;
+  if (room.matchProfiles && room.matchProfiles.has(ctx.uid)) {
+    room.matchProfiles.set(newUid, room.matchProfiles.get(ctx.uid));
+    room.matchProfiles.delete(ctx.uid);
+    scheduleMatch(room);
+  }
   ctx.uid = newUid;
   send(ws, { t: 'joined', code: room.code, you: newUid });
   room.changed();
   notifyWatchers(room);
 }
+
+// ---------- Jam Match ----------
+// Recalcula pouco depois da última mudança (perfis chegam juntos quando a Jam começa).
+function scheduleMatch(room) {
+  if (!room.matchProfiles) return;
+  clearTimeout(room.matchTimer);
+  room.matchTimer = setTimeout(() => {
+    const people = [];
+    for (const [uid, profile] of room.matchProfiles) {
+      const m = room.members.get(uid);
+      if (m && m.ws) people.push({ uid, name: m.name, profile });
+    }
+    const skip = new Set(room.queue.map((q) => q.uri));
+    if (room.playback.item) skip.add(room.playback.item.uri);
+    room.matchResult = match.compute(people, skip);
+    broadcast(room, { t: 'match', ...room.matchResult });
+  }, 600);
+}
+
+// ---------- Jam Sync Lab ----------
+const LAB_HIST = 90; // 90 pontos a cada 2 s = 3 minutos
+const num = (v, min, max) => (Number.isFinite(+v) ? Math.max(min, Math.min(max, Math.round(+v))) : null);
+function cleanLab(l) {
+  return {
+    rtt: num(l.rtt, 0, 60000), // ida e volta até o servidor (ms)
+    jitter: num(l.jitter, 0, 60000), // variação do RTT (desvio padrão, ms)
+    offset: num(l.offset, -86400000, 86400000), // diferença do relógio do PC para o do servidor
+    precision: num(l.precision, 0, 60000), // incerteza do relógio (metade do menor RTT)
+    seekLat: num(l.seekLat, 0, 5000), // latência aprendida do seek
+    seeks: num(l.seeks, 0, 1e9), // seeks de correção desde que a extensão abriu
+    remote: !!l.remote,
+  };
+}
+const isDevUid = (uid) => {
+  const u = accounts.byUid(uid);
+  return !!(u && u.isDev);
+};
+let loopLag = 0;
 
 function denied(ws, text) {
   send(ws, { t: 'error', error: text || 'Só o anfitrião pode controlar esta Jam' });
@@ -641,8 +702,11 @@ function leave(ws, explicit) {
   ctx.room = null;
   const m = room.members.get(ctx.uid);
   if (m && m.ws === ws) {
-    if (explicit) room.members.delete(ctx.uid);
-    else m.ws = null; // desconexão: mantém o membro para reconectar
+    if (explicit) {
+      room.members.delete(ctx.uid);
+      if (room.matchProfiles) room.matchProfiles.delete(ctx.uid);
+    } else m.ws = null; // desconexão: mantém o membro para reconectar
+    scheduleMatch(room);
   }
   if (explicit) send(ws, { t: 'left' });
   room.changed();
@@ -712,8 +776,47 @@ setInterval(() => {
         av: m.av || null,
       })),
     });
+    // Jam Sync Lab: guarda o histórico e manda só para contas de desenvolvimento.
+    for (const m of room.members.values()) {
+      if (!m.ws) continue;
+      if (!m.labHist) m.labHist = [];
+      m.labHist.push({ t, drift: m.drift, rtt: m.lab ? m.lab.rtt : null, jitter: m.lab ? m.lab.jitter : null });
+      if (m.labHist.length > LAB_HIST) m.labHist.shift();
+    }
+    const devs = online.filter((m) => isDevUid(m.uid));
+    if (devs.length) {
+      const lab = {
+        t: 'lab',
+        at: t,
+        server: { loopLag, conns: wss.clients.size, rooms: rooms.size, uptime: Math.round(process.uptime()), mem: Math.round(process.memoryUsage().rss / 1048576) },
+        members: online.map((m) => ({ uid: m.uid, name: m.name, device: m.device || null, ver: m.ver || null, drift: m.drift, cur: m.lab || null, hist: m.labHist })),
+      };
+      for (const d of devs) send(d.ws, lab);
+    }
   }
 }, 2000);
+
+// Atraso do loop de eventos do servidor (Jam Sync Lab): quanto um timer de 1 s atrasa.
+{
+  let expect = Date.now() + 1000;
+  setInterval(() => {
+    const n = Date.now();
+    loopLag = Math.max(0, n - expect);
+    expect = n + 1000;
+  }, 1000).unref();
+}
+
+// Conta marcada como desenvolvimento no banco: vale em até 1 minuto, sem deploy.
+setInterval(() => {
+  accounts
+    .refreshDevs()
+    .then((changed) => {
+      for (const u of changed) {
+        for (const c of wss.clients) if (c.ctx && c.ctx.token && accounts.userFromToken(c.ctx.token) === u) send(c, { t: 'account', user: accounts.publicUser(u) });
+      }
+    })
+    .catch((e) => console.error('[contas] devs', e.message));
+}, 60000).unref();
 
 // ---------- start ----------
 (async () => {
@@ -737,4 +840,4 @@ setInterval(() => {
   server.listen(PORT, HOST, () => console.log(`Jam server ouvindo em ${HOST || ''}:${PORT}`));
 })();
 
-module.exports = { server, rooms, limits, createdByIp, authByIp };
+module.exports = { server, rooms, limits, createdByIp, authByIp, accounts };
