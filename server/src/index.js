@@ -668,6 +668,8 @@ function cleanLab(l) {
     seekLat: num(l.seekLat, 0, 5000), // latência aprendida do seek
     seeks: num(l.seeks, 0, 1e9), // seeks de correção desde que a extensão abriu
     manual: num(l.manual, -1000, 1000), // ajuste manual de atraso (eco com outro PC), em Ajustes
+    outLat: num(l.outLat, 0, 5000), // demora estimada da saída de som (AudioContext.outputLatency), experimento
+    baseLat: num(l.baseLat, 0, 5000), // AudioContext.baseLatency
     remote: !!l.remote,
   };
 }

@@ -660,7 +660,7 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     await sleep(400);
     const liaUid = last(lia, 'account').user.uid;
     accounts.setDevForTest(liaUid, true);
-    lia.send({ t: 'report', drift: 12, lab: { rtt: 40, jitter: 5, offset: -300, precision: 20, seekLat: 90, seeks: 3, remote: false, manual: 120 } });
+    lia.send({ t: 'report', drift: 12, lab: { rtt: 40, jitter: 5, offset: -300, precision: 20, seekLat: 90, seeks: 3, remote: false, manual: 120, outLat: 180, baseLat: 10 } });
     max.send({ t: 'report', drift: -30, lab: { rtt: 'x', jitter: 1e12 } });
     await sleep(4300);
     const lab = last(lia, 'lab');
@@ -668,6 +668,7 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     const ml = lab.members.find((m) => m.uid === liaUid);
     assert.strictEqual(ml.cur.rtt, 40);
     assert.strictEqual(ml.cur.manual, 120, 'ajuste manual de atraso aparece no Lab');
+    assert.strictEqual(ml.cur.outLat, 180, 'demora da saída de som aparece no Lab');
     assert(ml.hist.length >= 1 && ml.hist[ml.hist.length - 1].rtt === 40, 'histórico para os gráficos');
     const mx = lab.members.find((m) => m.name === 'max_comum');
     assert.strictEqual(mx.cur.rtt, null, 'número inválido vira null');

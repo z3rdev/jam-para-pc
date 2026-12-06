@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.17.0
+// VERSION: 1.18.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.17.0';
+  const JAM_VERSION = '1.18.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1032,11 +1032,42 @@
   }
 
   // Métricas para o Jam Sync Lab: RTT, jitter (desvio padrão do RTT), precisão do relógio etc.
+  // Demora da saída de som (experimento, só medição): o Chromium do Spotify estima quanto o som leva do
+  // player até a caixa/fone (buffer do Windows, placa, Bluetooth). Ainda não entra na sincronia: vai para o
+  // Lab e o log, para comparar com o ajuste manual que tirou o eco. Mede ao abrir, quando muda o aparelho
+  // de som e a cada 60 s; abre um AudioContext mudo, lê e fecha.
+  async function measureOutputLatency() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || S.outLatBusy) return;
+    S.outLatBusy = true;
+    let ctx = null;
+    try {
+      ctx = new AC({ latencyHint: 'playback' });
+      if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 500))]);
+      await new Promise((r) => setTimeout(r, 300)); // o outputLatency só se firma com o contexto rodando
+      const out = Number.isFinite(ctx.outputLatency) ? Math.round(ctx.outputLatency * 1000) : null;
+      const base = Number.isFinite(ctx.baseLatency) ? Math.round(ctx.baseLatency * 1000) : null;
+      const prev = S.outLat;
+      S.outLat = { out, base, rate: ctx.sampleRate, state: ctx.state, at: Date.now() };
+      if (!prev || prev.out !== out || prev.base !== base) jlog('saída de som', { saidaMs: out, baseMs: base, taxa: ctx.sampleRate, estado: ctx.state });
+    } catch (e) {
+      if (!S.outLat) jlog('saída de som', { erro: String((e && e.message) || e) });
+    } finally {
+      S.outLatBusy = false;
+      if (ctx) ctx.close().catch(() => {});
+    }
+  }
+  setTimeout(measureOutputLatency, 3000);
+  setInterval(measureOutputLatency, 60000);
+  try {
+    navigator.mediaDevices.addEventListener('devicechange', () => setTimeout(measureOutputLatency, 1000));
+  } catch {}
+
   function labMetrics() {
     const rtts = S.clockSamples.map((x) => x.rtt);
     const avg = rtts.length ? rtts.reduce((a, b) => a + b, 0) / rtts.length : 0;
     const jitter = rtts.length > 1 ? Math.sqrt(rtts.reduce((a, b) => a + (b - avg) * (b - avg), 0) / rtts.length) : 0;
-    return { rtt: S.rtt, jitter, offset: S.clockOffset, precision: S.rtt / 2, seekLat: lat(), seeks: S.seekCount, remote: !!S.device, manual: cfg.offset };
+    return { rtt: S.rtt, jitter, offset: S.clockOffset, precision: S.rtt / 2, seekLat: lat(), seeks: S.seekCount, remote: !!S.device, manual: cfg.offset, outLat: S.outLat ? S.outLat.out : null, baseLat: S.outLat ? S.outLat.base : null };
   }
 
   // ---------------- Jam Match ----------------
@@ -1316,6 +1347,7 @@
         atrasoDoSeekMs: Math.round(lat()),
         atrasoDoComecoMs: Math.round(startLat()),
         ajusteManualMs: cfg.offset,
+        saidaDeSom: S.outLat ? { estimadaMs: S.outLat.out, baseMs: S.outLat.base, taxa: S.outLat.rate, estado: S.outLat.state, medidaEm: new Date(S.outLat.at).toISOString() } : null,
         seeksDeCorrecao: S.seekCount,
         metricasAtuais: labMetrics(),
       },
@@ -1388,7 +1420,7 @@
 
     // Comparativo
     const table = `<div class="lab-table"><table>
-        <thead><tr><th>Pessoa</th><th>Onde</th><th class="num">Erro agora</th><th class="num">Erro médio</th><th class="num">Sincronia</th><th class="num">RTT</th><th class="num">Jitter</th><th class="num">Precisão</th><th class="num">Relógio</th><th class="num">Atraso do seek</th><th class="num">Ajuste manual</th><th class="num">Seeks</th></tr></thead>
+        <thead><tr><th>Pessoa</th><th>Onde</th><th class="num">Erro agora</th><th class="num">Erro médio</th><th class="num">Sincronia</th><th class="num">RTT</th><th class="num">Jitter</th><th class="num">Precisão</th><th class="num">Relógio</th><th class="num">Atraso do seek</th><th class="num">Ajuste manual</th><th class="num">Saída de som</th><th class="num">Seeks</th></tr></thead>
         <tbody>${ms
           .map(
             (x) => `<tr>
@@ -1403,6 +1435,7 @@
           <td class="num">${x.c.offset == null ? '—' : (x.c.offset > 0 ? '+' : '') + Math.round(x.c.offset) + ' ms'}</td>
           <td class="num">${f(x.c.seekLat)}</td>
           <td class="num">${x.c.manual == null ? '—' : (x.c.manual > 0 ? '+' : '') + x.c.manual + ' ms'}</td>
+          <td class="num" title="${x.c.baseLat == null ? '' : 'base ' + x.c.baseLat + ' ms'}">${f(x.c.outLat)}</td>
           <td class="num">${x.c.seeks == null ? '—' : x.c.seeks}</td>
         </tr>`
           )
@@ -1468,6 +1501,7 @@
           <dt>Relógio vs servidor</dt><dd>Diferença entre o relógio do PC e o do servidor. Pode ser grande; o que importa é ser estável.</dd>
           <dt>Atraso do seek</dt><dd>Quanto o Spotify demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
           <dt>Ajuste manual</dt><dd>O que a pessoa pôs em Ajustes → "Ouvindo eco com outro PC?". Compensa a demora do som até a caixa/fone, que a Jam não mede. Os erros de sincronia já contam com ele.</dd>
+          <dt>Saída de som</dt><dd>Experimento: quanto o Chromium do Spotify estima que o som demora até a caixa/fone (Bluetooth costuma dar 150–250 ms). Ainda não entra na sincronia; serve para comparar com o "Ajuste manual" de quem tirou o eco.</dd>
           <dt>Seeks de correção</dt><dd>Quantas vezes a extensão pulou a música para acertar a sincronia desde que abriu.</dd>
           <dt>Atraso do loop</dt><dd>Se o servidor está sobrecarregado: acima de ~50 ms começa a atrapalhar.</dd>
         </dl></div>`
