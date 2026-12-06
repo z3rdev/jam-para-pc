@@ -482,6 +482,8 @@ function handle(ws, msg) {
           return room.playNow(msg.id);
         case 'playHistory': // tocar de novo uma música do Histórico
           return room.playHistory(msg.id, by);
+        case 'pick': // escolheu uma música no próprio Spotify: vira a da Jam numa troca só
+          return room.pick(msg.item, by, hint);
       }
       return;
     }
@@ -645,8 +647,12 @@ function scheduleMatch(room) {
         scheduleMatch(room);
       }, 3000);
     };
-    room.matchResult = match.compute(people, skip, later);
-    broadcast(room, { t: 'match', ...room.matchResult });
+    const result = match.compute(people, skip, later);
+    const key = JSON.stringify(result);
+    room.matchResult = result;
+    if (key === room.matchKey) return; // nada mudou: não reenvia (quem entra recebe o último ao entrar)
+    room.matchKey = key;
+    broadcast(room, { t: 'match', ...result });
   }, 600);
 }
 
@@ -807,6 +813,13 @@ setInterval(() => {
     }
   }
 }, 2000);
+
+// Jam Match: confere de novo a cada 30 s (fila, música tocando e gêneros que chegaram depois mudam as sugestões).
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (room.active && room.matchProfiles && room.matchProfiles.size && [...room.members.values()].some((m) => m.ws)) scheduleMatch(room);
+  }
+}, 30000).unref();
 
 // Atraso do loop de eventos do servidor (Jam Sync Lab): quanto um timer de 1 s atrasa.
 {

@@ -277,6 +277,23 @@ class Room {
     this.startItem(prev);
   }
 
+  // Alguém escolheu uma música no próprio Spotify: vira a música da Jam numa troca só. Antes eram dois
+  // comandos (adicionar na fila + pular) e o estado do meio, ainda com a música anterior, fazia o PC dessa
+  // pessoa recarregar a anterior: ficava sem som e a escolhida entrava atrasada.
+  // hint = { pos, at }: onde o PC dela já está tocando. A sala começa nesse ponto: o som dela não corta
+  // e os outros entram junto, no mesmo ponto.
+  pick(raw, by, hint) {
+    const item = cleanItem(raw, (by && by.name) || '', (by && by.uid) || '');
+    if (!item) return false;
+    if (this.playback.item && this.playback.item.uri === item.uri) return false;
+    this.queue = this.queue.filter((q) => q.uri !== item.uri);
+    const hp = Number(hint && hint.pos);
+    const ha = Number(hint && hint.at);
+    const ok = Number.isFinite(hp) && Number.isFinite(ha) && hp >= 0 && hp < 30000 && Math.abs(ha - now()) <= 3000;
+    this.startItem(item, ok ? ha - hp : null);
+    return true;
+  }
+
   playNow(id) {
     const idx = this.queue.findIndex((q) => q.id === id);
     if (idx < 0) return;

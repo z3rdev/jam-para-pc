@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.15.0
+// VERSION: 1.16.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.15.0';
+  const JAM_VERSION = '1.16.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -767,9 +767,12 @@
     const expected = expectedPosition();
     const dur = p.item.durationMs || P.getDuration() || 0;
 
+    if (S.localPick && (p.item.uri === S.localPick.uri || Date.now() > S.localPick.until)) S.localPick = null;
     // Música errada carregada.
     if (localUri !== p.item.uri) {
       S.wasPlaying = false;
+      // Esta pessoa acabou de escolher esta música: espera a sala trocar, sem voltar para a anterior.
+      if (S.localPick && localUri === S.localPick.uri) return;
       const nextQ = S.room.queue[0];
       // A Jam já carregou a próxima (fim da faixa pelo relógio do próprio player): espera o servidor trocar.
       if (p.playing && nextQ && localUri === nextQ.uri && S.preloaded === nextQ.uri && Date.now() - S.loadingSince < 10000) return;
@@ -1059,18 +1062,22 @@
     const artists = (ar.items || []).filter((a) => a.type === 'artist').map((a) => [id(a.uri), a.name || '']);
     return tracks.length || artists.length ? { tracks, artists } : null;
   }
-  async function sendMatchProfile() {
+  // onlyIfChanged: conferência de 30 s; só manda se a biblioteca mudou (curtiu/descurtiu, seguiu artista).
+  async function sendMatchProfile(onlyIfChanged) {
     if (!inJam()) return;
-    if (!cfg.matchOn) return send({ t: 'match:profile', off: true });
+    if (!cfg.matchOn) return onlyIfChanged === true ? undefined : send({ t: 'match:profile', off: true });
     try {
-      // A biblioteca muda pouco: monta uma vez a cada 6 h.
-      if (!S.matchProfile || Date.now() - S.matchProfileAt > 6 * 3600e3) {
-        S.matchProfile = await buildMatchProfile();
-        S.matchProfileAt = Date.now();
-      }
-      if (S.matchProfile && inJam()) send({ t: 'match:profile', ...S.matchProfile });
+      S.matchProfile = await buildMatchProfile();
+      S.matchProfileAt = Date.now();
+      if (!S.matchProfile || !inJam()) return;
+      const key = JSON.stringify(S.matchProfile);
+      if (onlyIfChanged === true && key === S.matchSentKey && S.matchSentRoom === S.room.code) return;
+      S.matchSentKey = key;
+      S.matchSentRoom = S.room.code;
+      send({ t: 'match:profile', ...S.matchProfile });
     } catch {}
   }
+  setInterval(() => sendMatchProfile(true), 30000); // Jam Match: confere a biblioteca a cada 30 s
 
   function matchHtml() {
     const r = S.room;
@@ -1485,8 +1492,10 @@
     // Usuário escolheu outra música: vira "tocar agora" na Jam.
     if (canControl() && uri && /^spotify:(track|episode):/.test(uri)) {
       const it = itemFromPlayer();
-      send({ t: 'queue:add', item: it, playNext: true });
-      send({ t: 'cmd', op: 'next' });
+      // Uma troca só, começando onde este PC já está tocando: o som daqui não corta.
+      S.localPick = { uri, until: Date.now() + 4000 };
+      const at = P.isPlaying() ? { pos: Math.round(progress()), at: Math.round(serverNow()) } : {};
+      send({ t: 'cmd', op: 'pick', item: it, ...at });
     } else {
       notify('Jam: só o anfitrião troca a música');
       applySync(true);

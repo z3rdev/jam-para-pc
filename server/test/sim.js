@@ -341,6 +341,25 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert.deepStrictEqual(h.history.map((x) => x.name), ['Dois'], 'a que tocava vai para o histórico, sem repetir');
     assert(!h.playHistory('nao-existe', null), 'id desconhecido não faz nada');
     console.log('tocar de novo pelo histórico ok');
+    // escolher uma música no próprio Spotify: uma troca só, começando onde o PC de quem escolheu já está
+    const k = new Room('TESTE5', 'x');
+    k.add(T('PICK00000001', 60000, 'Antiga'), 'Ana', { uid: 'a' });
+    k.add(T('PICK00000002', 60000, 'Escolhida'), 'Ana', { uid: 'a' }); // também está na fila
+    let changes = 0;
+    k.hooks.onChange = () => changes++;
+    const t0 = Date.now();
+    assert(k.pick(T('PICK00000002', 60000, 'Escolhida'), { uid: 'b', name: 'Beto' }, { pos: 400, at: t0 }), 'escolha vira a música da Jam');
+    assert.strictEqual(k.playback.item.name, 'Escolhida');
+    assert.strictEqual(k.playback.item.addedBy, 'Beto');
+    assert(k.playback.playing);
+    assert.strictEqual(k.playback.at, t0 - 400, 'começa onde o PC de quem escolheu já está, sem esperar');
+    assert(!k.queue.some((q) => q.name === 'Escolhida'), 'sai da fila');
+    assert.deepStrictEqual(k.history.map((x) => x.name), ['Antiga']);
+    assert(changes <= 1, 'uma troca só (sem estado intermediário com a música antiga)');
+    assert(!k.pick(T('PICK00000002', 60000, 'Escolhida'), null, null), 'a mesma que já toca não troca');
+    assert(k.pick(T('PICK00000003', 60000, 'Sem dica'), null, { pos: 99999, at: t0 }));
+    assert(k.playback.at > Date.now(), 'dica inválida: começa no futuro, como troca normal');
+    console.log('escolher música no Spotify ok');
   }
 
   // identidade: o uid vem da chave secreta; quem só sabe o uid de alguém não se passa por ele
