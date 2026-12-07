@@ -42,6 +42,9 @@
   .alert.show { display: block; }
   .alert b { display: block; margin-bottom: 4px; }
   .alert .row button { padding: 9px 12px; font-size: 13px; }
+  .alert.clock { background: #2a2614; border-color: #6b5a14; }
+  .alert.clock b { color: #f5c518; }
+  .alert .small { font-size: 12px; color: var(--muted); margin-top: 6px; }
   .card { background: var(--card); border-radius: 12px; padding: 14px; margin-top: 14px; }
   .join { display: flex; gap: 8px; }
   input { flex: 1; min-width: 0; background: #2a2a2a; border: 1px solid #3e3e3e; color: #fff; border-radius: 8px; padding: 10px 12px; font: inherit; user-select: text; }
@@ -66,6 +69,16 @@
     <b id="alert-title"></b>
     <div id="alert-text"></div>
     <div class="row" id="alert-actions"></div>
+  </div>
+
+  <div class="alert clock" id="clock">
+    <b id="clock-title"></b>
+    <div>Com a hora errada o Spotify pode não entrar na conta e a Jam pode não conectar.</div>
+    <div class="row">
+      <button class="ghost" id="clock-fix">Acertar hora</button>
+      <button class="ghost" id="clock-tz">Ajustes de data e hora</button>
+    </div>
+    <div class="small" id="clock-msg">O Windows vai pedir permissão de administrador. Se a hora ficar certa mas o relógio mostrar outra, o fuso horário está errado: confira em "Ajustes de data e hora".</div>
   </div>
 
   <h2>Instalação</h2>
@@ -238,7 +251,49 @@
     }
   };
 
+  // ---------------- relógio do PC ----------------
+  function fmtOffset(o) {
+    const a = Math.abs(o);
+    const t = a >= 86400 ? Math.round(a / 86400) + (Math.round(a / 86400) === 1 ? ' dia' : ' dias')
+      : a >= 3600 ? Math.round(a / 3600) + (Math.round(a / 3600) === 1 ? ' hora' : ' horas')
+      : Math.round(a / 60) + ' minutos';
+    // offset > 0: o servidor está na frente, então o PC está atrasado
+    return `O relógio do seu PC está ${t} ${o > 0 ? 'atrasado' : 'adiantado'}`;
+  }
+  function showClock(c) {
+    if (c && c.wrong) {
+      $('clock-title').textContent = fmtOffset(c.offsetSecs);
+      $('clock').classList.add('show');
+    } else $('clock').classList.remove('show');
+  }
+  async function checkClock() {
+    try { showClock(await invoke('clock')); } catch {}
+  }
+  $('clock-fix').onclick = async () => {
+    const b = $('clock-fix');
+    b.disabled = true;
+    b.textContent = 'Acertando…';
+    try {
+      const c = await invoke('fix_clock');
+      if (c.wrong) {
+        showClock(c);
+        $('clock-msg').textContent = 'A hora ainda não ficou certa. Tente ligar "Definir horário automaticamente" em Ajustes de data e hora.';
+      } else {
+        $('clock').classList.remove('show');
+        $('join-msg').textContent = 'Hora do PC acertada.';
+      }
+    } catch (err) {
+      $('clock-msg').textContent = String(err);
+    } finally {
+      b.disabled = false;
+      b.textContent = 'Acertar hora';
+    }
+  };
+  $('clock-tz').onclick = () => openLink('dateandtime');
+  $('refresh').addEventListener('click', () => !busy && checkClock());
+
   refresh();
+  checkClock();
 </script>
 </body>
 </html>

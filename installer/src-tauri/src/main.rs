@@ -6,11 +6,17 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
 
 const SERVER: &str = "https://jam.seudominio.com";
+// Hora do servidor por http:// (sem TLS): com o relógio do PC muito errado o HTTPS falha, justamente
+// o caso que precisamos detectar. Só lê o cabeçalho Date.
+const CLOCK_URL: &str = "http://jam.seudominio.com/version";
+// Acima disso o aviso aparece (certificados HTTPS começam a falhar com horas de diferença; 2 min já
+// indica relógio sem sincronizar).
+const CLOCK_WARN_SECS: f64 = 120.0;
 const SPICETIFY_FALLBACK: &str = "2.46.7";
 const SPOTIFY_DOWNLOAD: &str = "https://www.spotify.com/br-pt/download/windows/";
 // Instalador oficial (sempre baixa a versão mais nova). Só roda se a assinatura for da Spotify AB.
@@ -569,6 +575,103 @@ async fn remove() -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+// ---------------- relógio do PC ----------------
+// A sincronia da Jam usa o relógio do servidor e não depende da hora do PC. Mas com a hora muito
+// errada (horas ou dias) os certificados HTTPS parecem vencidos: o Spotify não faz login e a Jam não
+// conecta. Aqui só avisamos e, se a pessoa clicar, acertamos (com permissão de administrador).
+
+/// "Mon, 07 Dec 2026 01:11:33 GMT" -> segundos desde 1970 (UTC).
+fn parse_http_date(s: &str) -> Option<i64> {
+    let p: Vec<&str> = s.split_whitespace().collect();
+    if p.len() < 5 {
+        return None;
+    }
+    let day: i64 = p[1].parse().ok()?;
+    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .iter()
+        .position(|m| *m == p[2])? as i64
+        + 1;
+    let year: i64 = p[3].parse().ok()?;
+    let hms: Vec<i64> = p[4].split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if hms.len() != 3 || !(1..=31).contains(&day) {
+        return None;
+    }
+    // dias desde 1970-01-01 (algoritmo days_from_civil)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hms[0] * 3600 + hms[1] * 60 + hms[2])
+}
+
+fn now_secs() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
+/// Quanto o relógio do PC está atrasado (+) ou adiantado (−) em segundos, pela hora do servidor.
+fn clock_offset() -> Option<f64> {
+    let c = reqwest::blocking::Client::builder()
+        .user_agent(concat!("jam-instalador/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(6))
+        .build()
+        .ok()?;
+    let t0 = now_secs();
+    let r = c.head(CLOCK_URL).send().ok()?;
+    let t1 = now_secs();
+    let server = parse_http_date(r.headers().get("date")?.to_str().ok()?)? as f64 + 0.5; // Date corta os décimos
+    Some(server - (t0 + t1) / 2.0)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Clock {
+    offset_secs: Option<f64>, // None: não deu para medir (sem internet)
+    wrong: bool,
+}
+fn clock_status() -> Clock {
+    let offset_secs = clock_offset();
+    Clock { offset_secs, wrong: offset_secs.is_some_and(|o| o.abs() > CLOCK_WARN_SECS) }
+}
+
+#[tauri::command]
+async fn clock() -> Clock {
+    tauri::async_runtime::spawn_blocking(clock_status)
+        .await
+        .unwrap_or(Clock { offset_secs: None, wrong: false })
+}
+
+/// Acerta a hora do Windows: ajusta pela diferença medida agora (vale mesmo com dias de erro, que o
+/// w32tm recusa) e liga a sincronização automática do Windows para não voltar a errar.
+/// Pede permissão de administrador (UAC) só aqui, quando a pessoa clica.
+#[tauri::command]
+async fn fix_clock() -> Result<Clock, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let off = clock_offset().ok_or("Não consegui ver a hora certa: confira a internet e tente de novo.")?;
+        let secs = off.round() as i64;
+        // sem aspas no script elevado: só números e comandos fixos
+        let inner = format!(
+            "Set-Date -Adjust ([TimeSpan]::FromSeconds({secs})) | Out-Null;              Set-Service w32time -StartupType Automatic; Start-Service w32time; w32tm /resync /force | Out-Null"
+        );
+        let outer = format!(
+            "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command','{inner}'"
+        );
+        powershell(&outer).map_err(|e| {
+            if e.to_lowercase().contains("cancel") {
+                "Sem a permissão de administrador não dá para mudar a hora.".to_string()
+            } else {
+                format!("Não consegui acertar a hora: {e}")
+            }
+        })?;
+        Ok(clock_status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Aceita o link (https://.../j/CODIGO) ou só o código, e abre o Spotify na Jam.
 fn parse_code(input: &str) -> Option<String> {
     let s = input.trim().trim_end_matches('/');
@@ -599,6 +702,7 @@ fn open_link(which: String) -> Result<(), String> {
         "spotify" => SPOTIFY_DOWNLOAD,
         "store" => "ms-settings:appsfeatures",
         "download" => download.as_str(),
+        "dateandtime" => "ms-settings:dateandtime",
         _ => SERVER,
     };
     open_external(url)
@@ -606,7 +710,7 @@ fn open_link(which: String) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![status, install, remove, join, open_link])
+        .invoke_handler(tauri::generate_handler![status, install, remove, join, open_link, clock, fix_clock])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o instalador");
 }
@@ -632,6 +736,22 @@ mod tests {
         assert!(newer("1.10.0", "1.9.9"));
         assert!(!newer("1.1.0", "1.1.0"));
         assert!(newer("2.0", "1.9.9"));
+    }
+
+    #[test]
+    fn data_do_cabecalho_http() {
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("Mon, 07 Dec 2026 01:11:33 GMT"), Some(1_796_605_893));
+        assert_eq!(parse_http_date("Tue, 29 Feb 2028 12:00:00 GMT"), Some(1_835_438_400));
+        assert_eq!(parse_http_date("lixo"), None);
+    }
+
+    #[test]
+    #[ignore] // usa a internet: cargo test -- --ignored
+    fn mede_relogio_no_servidor() {
+        let c = clock_status();
+        println!("diferença do relógio: {:?} s", c.offset_secs);
+        assert!(c.offset_secs.is_some());
     }
 
     #[test]

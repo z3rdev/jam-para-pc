@@ -9,7 +9,7 @@
 Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, direto no Spotify Desktop.
 
 [![Versão da extensão](https://img.shields.io/badge/extensão-1.21.0-1db954?style=flat-square)](extension/jam.js)
-[![Instalador](https://img.shields.io/badge/instalador-1.2.0-1db954?style=flat-square)](installer/)
+[![Instalador](https://img.shields.io/badge/instalador-1.3.0-1db954?style=flat-square)](installer/)
 [![Node](https://img.shields.io/badge/node-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](server/)
 [![Spicetify](https://img.shields.io/badge/Spicetify-extensão-ff6b6b?style=flat-square)](https://spicetify.app)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](installer/)
@@ -41,7 +41,7 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 | 💚 **Jam Match** | Quanto o gosto de cada um combina: artistas, músicas e gêneros em comum. Só aparece o que é em comum, nunca a biblioteca de ninguém. |
 | 🔊 **Ajuste de eco** | Fone Bluetooth ou caixa com atraso? O **teste com bipes** toca um som diferente em cada PC. Ajuste até os bipes virarem um só (±1500 ms). |
 | 🧪 **Jam Sync Lab** | Para desenvolvedores: gráficos de erro de sincronia, ping e jitter por pessoa (separados ou juntos), e log para baixar. |
-| 🛠️ **Instalador** | Instala Spotify, Spicetify e a extensão, e repara quando uma atualização do Spotify apaga a Jam. Avisa quando há versão nova. |
+| 🛠️ **Instalador** | Instala Spotify, Spicetify e a extensão, e repara quando uma atualização do Spotify apaga a Jam. Avisa quando há versão nova e quando o relógio do PC está errado (e acerta com um clique). |
 
 ## 🚀 Começar
 
@@ -163,7 +163,7 @@ O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; 
 
 - **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de [extension/jam.js](extension/jam.js). Suba os dois a cada mudança e publique. Quem estiver com a versão velha vê o aviso **"Versão nova da Jam"**.
 - **Instalador:** `version` em [Cargo.toml](installer/src-tauri/Cargo.toml).
-- `GET /version` → `{"extension":"1.21.0","installer":"1.2.0"}`
+- `GET /version` → `{"extension":"1.21.0","installer":"1.3.0"}`
 
 ## 🗂️ Estrutura
 
