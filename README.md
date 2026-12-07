@@ -8,8 +8,8 @@
 
 Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, direto no Spotify Desktop.
 
-[![Versão da extensão](https://img.shields.io/badge/extensão-1.21.0-1db954?style=flat-square)](extension/jam.js)
-[![Instalador](https://img.shields.io/badge/instalador-1.3.0-1db954?style=flat-square)](installer/)
+[![Versão da extensão](https://img.shields.io/badge/extensão-1.21.1-1db954?style=flat-square)](extension/jam.js)
+[![Instalador](https://img.shields.io/badge/instalador-1.4.0-1db954?style=flat-square)](installer/)
 [![Node](https://img.shields.io/badge/node-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](server/)
 [![Spicetify](https://img.shields.io/badge/Spicetify-extensão-ff6b6b?style=flat-square)](https://spicetify.app)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](installer/)
@@ -155,6 +155,16 @@ npm install
 npm run build   # → installer/src-tauri/target/release/jam-instalador.exe
 ```
 
+Compilado assim (como sai do GitHub), o instalador **não vem com servidor nenhum**: na primeira vez ele pede o endereço do servidor da Jam, confere se é mesmo um servidor Jam e guarda em `%APPDATA%\JamParaPC\server.txt`. Dá para trocar depois pelo link **Servidor** no rodapé. A extensão instalada passa a conectar nesse servidor.
+
+Para distribuir o instalador do **seu** servidor já configurado (quem baixa não digita nada), compile com o endereço embutido:
+
+```powershell
+.\deploy\build-installer.ps1 -Server https://jam.seudominio.com
+```
+
+Ou ponha `$env:JAM_SERVER = "https://jam.seudominio.com"` no `deploy\deploy.local.ps1` (fora do git). Com `JAM_SERVER` definido, o `deploy.ps1` se recusa a publicar um EXE compilado sem ele.
+
 O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; o `deploy/sign.ps1` está pronto para assinar com Certum (SimplySign) no futuro.
 
 </details>
@@ -163,7 +173,7 @@ O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; 
 
 - **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de [extension/jam.js](extension/jam.js). Suba os dois a cada mudança e publique. Quem estiver com a versão velha vê o aviso **"Versão nova da Jam"**.
 - **Instalador:** `version` em [Cargo.toml](installer/src-tauri/Cargo.toml).
-- `GET /version` → `{"extension":"1.21.0","installer":"1.3.0"}`
+- `GET /version` → `{"extension":"1.21.1","installer":"1.4.0"}`
 
 ## 🗂️ Estrutura
 

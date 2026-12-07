@@ -28,6 +28,12 @@ if (Test-Path $exe) {
   if ($sig.SignerCertificate -and $sig.SignerCertificate.Subject -match '\(TESTE\)') { throw "O instalador está assinado com o certificado de TESTE. Recompile (npm run build) e assine com o da Certum: .\deploy\sign.ps1" }
   if ($sig.Status -eq 'Valid') { Write-Host "==> Instalador assinado: $($sig.SignerCertificate.Subject)" }
   else { Write-Host "(instalador SEM assinatura: o Windows vai mostrar o aviso de app desconhecido. Para assinar: .\deploy\sign.ps1)" -ForegroundColor Yellow }
+  # Servidor embutido (.\deploy\build-installer.ps1): sem ele, quem baixa teria que digitar o endereço.
+  if ($env:JAM_SERVER) {
+    $host_ = $env:JAM_SERVER.TrimEnd('/') # com https:// (o jam.js embutido tem o domínio com wss://)
+    $bytes = [IO.File]::ReadAllBytes($exe)
+    if ([Text.Encoding]::ASCII.GetString($bytes).IndexOf($host_) -lt 0) { throw "O instalador não tem o servidor $host_ embutido. Compile com: .\deploy\build-installer.ps1" }
+  } else { Write-Host "(sem JAM_SERVER: o instalador publicado vai pedir o endereço do servidor)" -ForegroundColor Yellow }
   Copy-Item $exe (Join-Path $pub "Jam-para-PC.exe") -Force
 } else { Write-Host "(instalador não compilado: a página de convite mostra a instalação manual)" }
 # Versões publicadas (o servidor também lê a da extensão direto do jam.js).

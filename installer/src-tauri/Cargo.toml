@@ -1,6 +1,6 @@
 [package]
 name = "jam-instalador"
-version = "1.3.0"
+version = "1.4.0"
 description = "Instalador da Jam para PC (Spotify Desktop + Spicetify)"
 edition = "2021"
 

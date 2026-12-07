@@ -10,10 +10,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
-const SERVER: &str = "https://jam.seudominio.com";
-// Hora do servidor por http:// (sem TLS): com o relógio do PC muito errado o HTTPS falha, justamente
-// o caso que precisamos detectar. Só lê o cabeçalho Date.
-const CLOCK_URL: &str = "http://jam.seudominio.com/version";
+// Servidor da Jam embutido na compilação (JAM_SERVER=https://seu.dominio, ver deploy/build-installer.ps1).
+// Sem ele (código do GitHub), o instalador pede o endereço na primeira vez e guarda em server.txt.
+const BUILT_IN_SERVER: Option<&str> = option_env!("JAM_SERVER");
 // Acima disso o aviso aparece (certificados HTTPS começam a falhar com horas de diferença; 2 min já
 // indica relógio sem sincronizar).
 const CLOCK_WARN_SECS: f64 = 120.0;
@@ -29,6 +28,9 @@ const APP_INDEX: &str = include_str!("../../../extension/jam-pc/index.js");
 const APP_MANIFEST: &str = include_str!("../../../extension/jam-pc/manifest.json");
 
 // ---------------- caminhos ----------------
+fn server_file() -> PathBuf {
+    env_dir("APPDATA").join("JamParaPC").join("server.txt")
+}
 fn env_dir(k: &str) -> PathBuf {
     PathBuf::from(env::var(k).unwrap_or_default())
 }
@@ -269,22 +271,24 @@ struct ServerVersions {
     installer: Option<String>,
 }
 fn server_versions() -> ServerVersions {
+    let Some(base) = server() else { return ServerVersions::default() };
     reqwest::blocking::Client::builder()
         .user_agent(concat!("jam-instalador/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(6))
         .build()
         .ok()
-        .and_then(|c| c.get(format!("{SERVER}/version")).send().ok())
+        .and_then(|c| c.get(format!("{base}/version")).send().ok())
         .and_then(|r| r.text().ok())
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
 
 fn install_jam_file() -> Result<String, String> {
+    let base = server().ok_or("Configure o servidor da Jam primeiro.")?;
     let dir = ext_path().parent().unwrap().to_path_buf();
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let remote = http().ok().and_then(|c| {
-        c.get(format!("{SERVER}/jam.js"))
+        c.get(format!("{base}/jam.js"))
             .send()
             .and_then(|r| r.error_for_status())
             .and_then(|r| r.text())
@@ -302,6 +306,7 @@ fn install_jam_file() -> Result<String, String> {
         _ => (EMBEDDED_JAM.to_string(), "embutida no instalador"),
     };
     let ver = jam_version_in(&src).map(|v| format!("v{v} ")).unwrap_or_default();
+    let src = with_server(&src, &ws_url(&base));
     fs::write(ext_path(), &src).map_err(|e| format!("Não consegui salvar a extensão: {e}"))?;
     fs::create_dir_all(app_dir()).map_err(|e| e.to_string())?;
     fs::write(app_dir().join("index.js"), APP_INDEX).map_err(|e| e.to_string())?;
@@ -619,8 +624,11 @@ fn clock_offset() -> Option<f64> {
         .timeout(Duration::from_secs(6))
         .build()
         .ok()?;
+    // por http:// (sem TLS): com o relógio do PC muito errado o HTTPS falha, justamente o caso que
+    // precisamos detectar. Só lê o cabeçalho Date.
+    let url = format!("{}/version", server()?.replacen("https://", "http://", 1));
     let t0 = now_secs();
-    let r = c.head(CLOCK_URL).send().ok()?;
+    let r = c.head(url).send().ok()?;
     let t1 = now_secs();
     let server = parse_http_date(r.headers().get("date")?.to_str().ok()?)? as f64 + 0.5; // Date corta os décimos
     Some(server - (t0 + t1) / 2.0)
@@ -672,6 +680,91 @@ async fn fix_clock() -> Result<Clock, String> {
     .map_err(|e| e.to_string())?
 }
 
+// ---------------- servidor da Jam ----------------
+/// Servidor escolhido nesta máquina; senão, o embutido na compilação.
+fn server() -> Option<String> {
+    fs::read_to_string(server_file())
+        .ok()
+        .and_then(|s| normalize_server(&s))
+        .or_else(|| BUILT_IN_SERVER.and_then(normalize_server))
+}
+
+/// "jam.exemplo.com", "https://jam.exemplo.com/", "wss://jam.exemplo.com" -> "https://jam.exemplo.com".
+/// Sem esquema vira https; http só para testar na rede local.
+fn normalize_server(input: &str) -> Option<String> {
+    let s = input.trim().trim_end_matches('/');
+    let (scheme, rest) = match s.split_once("://") {
+        Some((sc, r)) => (sc.to_ascii_lowercase(), r),
+        None => ("https".to_string(), s),
+    };
+    let scheme = match scheme.as_str() {
+        "https" | "wss" => "https",
+        "http" | "ws" => "http",
+        _ => return None,
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let ok = !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+    ok.then(|| format!("{scheme}://{}", host.to_ascii_lowercase()))
+}
+
+/// Endereço que a extensão usa (WebSocket).
+fn ws_url(base: &str) -> String {
+    base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
+}
+
+/// Grava o servidor escolhido como padrão dentro do jam.js instalado.
+fn with_server(src: &str, ws: &str) -> String {
+    for marker in ["const DEFAULT_SERVER = '", "LS.get(KEY('server')) || '"] {
+        if let Some(i) = src.find(marker) {
+            let start = i + marker.len();
+            if let Some(len) = src[start..].find('\'') {
+                return format!("{}{}{}", &src[..start], ws, &src[start + len..]);
+            }
+        }
+    }
+    src.to_string()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerInfo {
+    server: Option<String>,
+    built_in: Option<String>,
+}
+
+#[tauri::command]
+fn get_server() -> ServerInfo {
+    ServerInfo { server: server(), built_in: BUILT_IN_SERVER.and_then(normalize_server) }
+}
+
+/// Confere se o endereço é mesmo um servidor da Jam (GET /version) e guarda.
+#[tauri::command]
+async fn set_server(input: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = normalize_server(&input).ok_or("Endereço inválido. Exemplo: jam.seudominio.com")?;
+        let c = reqwest::blocking::Client::builder()
+            .user_agent(concat!("jam-instalador/", env!("CARGO_PKG_VERSION")))
+            .timeout(Duration::from_secs(8))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let r = c
+            .get(format!("{base}/version"))
+            .send()
+            .map_err(|_| format!("Não consegui falar com {base}. Confira o endereço e a internet."))?;
+        let v: serde_json::Value = r.text().ok().and_then(|t| serde_json::from_str(&t).ok()).ok_or_else(|| format!("{base} respondeu, mas não parece um servidor da Jam."))?;
+        if v.get("extension").is_none() {
+            return Err(format!("{base} respondeu, mas não parece um servidor da Jam."));
+        }
+        let f = server_file();
+        fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?;
+        fs::write(&f, &base).map_err(|e| format!("Não consegui salvar: {e}"))?;
+        Ok(base)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Aceita o link (https://.../j/CODIGO) ou só o código, e abre o Spotify na Jam.
 fn parse_code(input: &str) -> Option<String> {
     let s = input.trim().trim_end_matches('/');
@@ -697,20 +790,21 @@ fn join(input: String) -> Result<String, String> {
 
 #[tauri::command]
 fn open_link(which: String) -> Result<(), String> {
-    let download = format!("{SERVER}/download");
+    let base = server();
+    let download = base.as_ref().map(|b| format!("{b}/download"));
     let url = match which.as_str() {
-        "spotify" => SPOTIFY_DOWNLOAD,
-        "store" => "ms-settings:appsfeatures",
-        "download" => download.as_str(),
-        "dateandtime" => "ms-settings:dateandtime",
-        _ => SERVER,
+        "spotify" => Some(SPOTIFY_DOWNLOAD),
+        "store" => Some("ms-settings:appsfeatures"),
+        "dateandtime" => Some("ms-settings:dateandtime"),
+        "download" => download.as_deref(),
+        _ => base.as_deref(),
     };
-    open_external(url)
+    open_external(url.ok_or("Configure o servidor da Jam primeiro.")?)
 }
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![status, install, remove, join, open_link, clock, fix_clock])
+        .invoke_handler(tauri::generate_handler![status, install, remove, join, open_link, clock, fix_clock, get_server, set_server])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o instalador");
 }
@@ -721,8 +815,8 @@ mod tests {
 
     #[test]
     fn codigo_do_link_ou_digitado() {
-        assert_eq!(parse_code("https://jam.seudominio.com/j/qp2pb7").as_deref(), Some("QP2PB7"));
-        assert_eq!(parse_code("https://jam.seudominio.com/j/QP2PB7/").as_deref(), Some("QP2PB7"));
+        assert_eq!(parse_code("https://jam.exemplo.com/j/qp2pb7").as_deref(), Some("QP2PB7"));
+        assert_eq!(parse_code("https://jam.exemplo.com/j/QP2PB7/").as_deref(), Some("QP2PB7"));
         assert_eq!(parse_code("  k7q2mz ").as_deref(), Some("K7Q2MZ"));
         assert_eq!(parse_code("spotify:search:jam-ABC123").as_deref(), Some("ABC123"));
         assert_eq!(parse_code("oi"), None);
@@ -736,6 +830,28 @@ mod tests {
         assert!(newer("1.10.0", "1.9.9"));
         assert!(!newer("1.1.0", "1.1.0"));
         assert!(newer("2.0", "1.9.9"));
+    }
+
+    #[test]
+    fn endereco_do_servidor() {
+        assert_eq!(normalize_server("jam.exemplo.com").as_deref(), Some("https://jam.exemplo.com"));
+        assert_eq!(normalize_server(" https://Jam.Exemplo.com/ ").as_deref(), Some("https://jam.exemplo.com"));
+        assert_eq!(normalize_server("wss://jam.exemplo.com/j/ABC").as_deref(), Some("https://jam.exemplo.com"));
+        assert_eq!(normalize_server("http://192.168.0.10:8787").as_deref(), Some("http://192.168.0.10:8787"));
+        assert_eq!(normalize_server("ftp://x.com"), None);
+        assert_eq!(normalize_server(""), None);
+        assert_eq!(normalize_server("a b.com"), None);
+        assert_eq!(ws_url("https://jam.exemplo.com"), "wss://jam.exemplo.com");
+        assert_eq!(ws_url("http://127.0.0.1:8787"), "ws://127.0.0.1:8787");
+    }
+
+    #[test]
+    fn grava_servidor_no_jam_js() {
+        let novo = "const DEFAULT_SERVER = 'wss://velho.com'; // x";
+        assert_eq!(with_server(novo, "wss://meu.com"), "const DEFAULT_SERVER = 'wss://meu.com'; // x");
+        let antigo = "return LS.get(KEY('server')) || 'wss://velho.com';";
+        assert_eq!(with_server(antigo, "wss://meu.com"), "return LS.get(KEY('server')) || 'wss://meu.com';");
+        assert!(with_server(EMBEDDED_JAM, "wss://meu.com").contains("const DEFAULT_SERVER = 'wss://meu.com'"));
     }
 
     #[test]

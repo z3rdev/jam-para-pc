@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.21.0
+// VERSION: 1.21.1
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.21.0';
+  const JAM_VERSION = '1.21.1';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -58,13 +58,15 @@
   );
   setInterval(bindPlayerEvents, 1000);
 
+  // Servidor padrão. O instalador troca este endereço pelo servidor configurado nele.
+  const DEFAULT_SERVER = 'wss://jam.seudominio.com';
   const LS = Spicetify.LocalStorage;
   const KEY = (k) => `jam-pc:${k}`;
 
   // ---------------- configurações locais ----------------
   const cfg = {
     get server() {
-      return LS.get(KEY('server')) || 'wss://jam.seudominio.com';
+      return LS.get(KEY('server')) || DEFAULT_SERVER;
     },
     set server(v) {
       LS.set(KEY('server'), v);
