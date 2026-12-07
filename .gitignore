@@ -1,6 +1,7 @@
 # dependências e builds
 node_modules/
 installer/src-tauri/target/
+installer/src-tauri/target-github/
 installer/src-tauri/gen/
 *.tgz
 *.log

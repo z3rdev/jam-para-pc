@@ -15,7 +15,7 @@ Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, d
 [![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](installer/)
 [![Licença MIT](https://img.shields.io/badge/licença-MIT-blue?style=flat-square)](LICENSE)
 
-[**⬇️ Baixar o instalador**](https://jam.seudominio.com/download) · [Como funciona](#-como-funciona) · [Recursos](#-recursos) · [Rodar o servidor](#-rodar-o-servidor)
+[**⬇️ Baixar o instalador**](https://github.com/z3rdev/jam-para-pc/releases/latest) · [Como funciona](#-como-funciona) · [Recursos](#-recursos) · [Rodar o servidor](#-rodar-o-servidor)
 
 </div>
 
@@ -34,7 +34,7 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 |---|---|
 | 🎯 **Sincronia fina** | Relógio do servidor estilo NTP, início agendado e correção contínua a cada 0,5 s. A diferença entre PCs costuma ficar em dezenas de ms. |
 | 📋 **Fila compartilhada** | Botão direito em música, álbum ou playlist → *Adicionar à Jam* ou *Tocar a seguir*. Também dá para colar link ou escolher uma música direto no Spotify. |
-| 🔗 **Convite com um clique** | Código de 6 letras e link `jam.seudominio.com/j/CODIGO`, que abre o Spotify já dentro da sala. |
+| 🔗 **Convite com um clique** | Código de 6 letras e link `seu-servidor/j/CODIGO`, que abre o Spotify já dentro da sala. |
 | 💬 **Chat e pessoas** | Quem está online, quanto cada PC está adiantado ou atrasado, anfitrião e co-anfitrião, e remover alguém. |
 | 💾 **Jams salvas** | A sala continua existindo, com histórico e botão de tocar de novo. |
 | 👤 **Contas opcionais** | Usuário, senha e foto, com selo ✓. Sem e-mail. |
@@ -45,9 +45,13 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 
 ## 🚀 Começar
 
-1. Baixe o **[instalador](https://jam.seudominio.com/download)** (Windows) e clique em **Instalar Jam**.
-2. Abra o Spotify. A Jam aparece como uma aba ao lado de **Fila**, e também no ícone Jam do topo.
-3. **Criar uma Jam** → **Copiar link de convite** → mande para os amigos.
+1. Tenha um **servidor da Jam** no ar: o seu ([rodar o servidor](#-rodar-o-servidor)) ou o de quem te convidou.
+2. Baixe o **[instalador](https://github.com/z3rdev/jam-para-pc/releases/latest/download/Jam-para-PC-Instalador.exe)** (Windows). Na primeira vez ele pede o endereço do servidor; depois é só clicar em **Instalar Jam**.
+3. Abra o Spotify. A Jam aparece como uma aba ao lado de **Fila**, e também no ícone Jam do topo.
+4. **Criar uma Jam** → **Copiar link de convite** → mande para os amigos.
+
+> [!TIP]
+> Vai hospedar a Jam para os amigos? Compile o instalador com o seu servidor embutido e publique no seu servidor (veja [Compilar o instalador](#-rodar-o-servidor)). Quem baixar de lá não precisa digitar endereço nenhum.
 
 <details>
 <summary><b>O que o instalador faz</b></summary>
