@@ -49,7 +49,7 @@ Write-Host "==> Assinando $(Split-Path $File -Leaf)"
 Write-Host "    certificado: $($cert.Subject)"
 Write-Host "    emissor:     $($cert.Issuer)  (válido até $($cert.NotAfter.ToString('dd/MM/yyyy')))"
 
-$sargs = @('sign', '/sha1', $cert.Thumbprint, '/fd', 'sha256', '/d', 'Jam para PC', '/du', 'https://jam.seudominio.com')
+$sargs = @('sign', '/sha1', $cert.Thumbprint, '/fd', 'sha256', '/d', 'Jam para PC', '/du', 'https://github.com/z3rdev/jam-para-pc')
 if ($TimestampUrl) { $sargs += @('/tr', $TimestampUrl, '/td', 'sha256') }
 $sargs += $File
 & $signtool.FullName @sargs

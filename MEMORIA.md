@@ -20,7 +20,7 @@ O projeto tem três partes:
 | Instalador | `installer/` | Tauri 2 (Rust) + `ui/index.html`. Instala o Spicetify, a extensão e o custom app, repara e entra por convite. Embute `jam.js` com `include_str!`. Desde a 1.3.0 avisa quando o relógio do PC está mais de 2 min errado (ver §8). Desde a 1.4.0 o servidor não é fixo no código (ver §6). |
 | Deploy | `deploy/` | `deploy.ps1` publica o servidor por Docker na VPS. `sign.ps1` assina o EXE (Certum). |
 
-- **Produção:** `wss://jam.seudominio.com`, atrás do Nginx Proxy Manager, que aponta para o container `jam-server:8787` com Websockets ligado.
+- **Produção:** o domínio do dono (em `$env:JAM_SERVER` no `deploy/deploy.local.ps1`, fora do git; **nunca** escreva o domínio em arquivo versionado), atrás do Nginx Proxy Manager, que aponta para o container `jam-server:8787` com Websockets ligado.
 - **Repositório:** público em https://github.com/z3rdev/jam-para-pc, branch `main`, licença MIT.
 
 Idioma: o dono do projeto fala **português (BR)**. Textos da interface, mensagens de commit e comentários do código são em português.

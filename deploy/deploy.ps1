@@ -20,6 +20,15 @@ if (-not (Test-Path (Join-Path $srv ".env"))) { throw "Falta server\.env" }
 $pub = Join-Path $srv "public"
 New-Item -ItemType Directory -Force $pub | Out-Null
 Copy-Item (Join-Path (Split-Path $PSScriptRoot -Parent) "extension\jam.js") (Join-Path $pub "jam.js") -Force
+# O jam.js do git vem sem servidor: grava o do dono (JAM_SERVER, em wss://) na cópia que o site serve.
+if ($env:JAM_SERVER) {
+  $ws = ($env:JAM_SERVER.TrimEnd('/') -replace '^https://', 'wss://' -replace '^http://', 'ws://')
+  $jsPath = Join-Path $pub "jam.js"
+  $js = [IO.File]::ReadAllText($jsPath)
+  if ($js -notmatch "const DEFAULT_SERVER = '[^']*';") { throw "jam.js sem const DEFAULT_SERVER" }
+  $js = [regex]::Replace($js, "const DEFAULT_SERVER = '[^']*';", "const DEFAULT_SERVER = '$ws';")
+  [IO.File]::WriteAllText($jsPath, $js, [Text.UTF8Encoding]::new($false))
+} else { Write-Host "(sem JAM_SERVER: o jam.js publicado vai sem servidor padrão)" -ForegroundColor Yellow }
 # Instalador (se já foi compilado com `npm run build` em installer/).
 $exe = Join-Path (Split-Path $PSScriptRoot -Parent) "installer\src-tauri\target\release\jam-instalador.exe"
 if (Test-Path $exe) {
