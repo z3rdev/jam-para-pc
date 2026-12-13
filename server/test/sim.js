@@ -314,6 +314,27 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     r.settings.autoplay = false;
     assert(!r.autoplay(T('RECOMENDA003', 200000, 'Desligada'), null, true), 'desligado não aceita');
     console.log('recomendação no fim da fila ok');
+    // prévia das próximas recomendações (fila vazia)
+    const u = new Room('TESTE4', 'x');
+    u.add(T('TOCANDOUP001', 200000, 'Tocando'), 'x');
+    const cur = u.playback.item.uri;
+    const recs = [T('PROXIMA00001', 1, 'P1'), T('PROXIMA00001', 1, 'P1 de novo'), T('TOCANDOUP001', 1, 'a atual'), { uri: 'javascript:alert(1)' }];
+    for (let i = 2; i <= 7; i++) recs.push(T('PROXIMA0000' + i, 1, 'P' + i));
+    assert(!u.setUpNext(recs, 'spotify:track:OUTRAMUSICA1'), 'prévia de outra música não vale');
+    assert(u.setUpNext(recs, cur));
+    assert.deepStrictEqual(u.snapshot().upNext.map((i) => i.name), ['P1', 'P2', 'P3', 'P4', 'P5'], 'até 5, sem repetidas, sem a atual, sem lixo');
+    assert(!u.setUpNext(recs, cur), 'mesma lista não avisa a sala de novo');
+    u.add(T('NAFILA000001', 1, 'Na fila'), 'x');
+    assert.deepStrictEqual(u.snapshot().upNext, [], 'com música na fila a prévia some');
+    u.queue = [];
+    u.settings.autoplay = false;
+    assert.deepStrictEqual(u.snapshot().upNext, [], 'recomendações desligadas: sem prévia');
+    u.settings.autoplay = true;
+    u.add(T('OUTRAUP00001', 1, 'Outra'), 'x');
+    u.next();
+    assert.strictEqual(u.playback.item.name, 'Outra');
+    assert.deepStrictEqual(u.snapshot().upNext, [], 'música nova: a prévia antiga some');
+    console.log('prévia das próximas recomendações ok');
     // sem repetidas
     const d = new Room('TESTE2', 'x');
     d.add(T('TOCANDO00001', 10000, 'Tocando'), 'x');
@@ -445,6 +466,12 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     bia.send({ t: 'autoplay', item: T('RECDABIA0001', 200000, 'Rec da Bia'), playing: true, pos: 100, at: Date.now() });
     await sleep(80);
     assert.strictEqual(room2.playback.item.uri, uri, 'convidado sem controle não escolhe a recomendação');
+    bia.send({ t: 'upnext', forUri: uri, items: [T('PREVIABIA001', 1, 'Prévia da Bia')] });
+    await sleep(80);
+    assert.deepStrictEqual(room2.snapshot().upNext, [], 'convidado sem controle não manda a prévia');
+    ana.send({ t: 'upnext', forUri: uri, items: [T('PREVIAANA001', 1, 'Prévia da Ana')] });
+    await sleep(80);
+    assert.strictEqual(bia.state.upNext[0] && bia.state.upNext[0].name, 'Prévia da Ana', 'a sala vê a prévia do anfitrião');
     ana.send({ t: 'autoplay', item: T('RECDAANA0001', 200000, 'Rec da Ana'), playing: true, pos: 100, at: Date.now() });
     await sleep(80);
     assert.strictEqual(room2.playback.item.name, 'Rec da Ana', 'anfitrião emenda a recomendação');

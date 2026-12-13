@@ -428,6 +428,11 @@ function handle(ws, msg) {
       room.autoplay(msg.item, { pos: msg.pos, at: msg.at }, !!msg.playing);
       return;
 
+    case 'upnext': // prévia das recomendações que o Spotify de quem escolhe vai tocar
+      if (!room.canControl(ctx.uid)) return;
+      room.setUpNext(msg.items, msg.forUri);
+      return;
+
     case 'kick': { // anfitrião tira alguém da Jam
       if (ctx.uid !== room.hostUid || msg.uid === ctx.uid || !room.members.has(msg.uid)) return denied(ws, 'Só o anfitrião tira pessoas da Jam');
       if (room.saved && room.saved.ownerUid === msg.uid) return denied(ws, 'O dono da Jam salva não pode ser removido');

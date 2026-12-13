@@ -57,6 +57,9 @@ class Room {
     this.saved = null; // { name, ownerUid }
     this.active = true;
     this.chat = []; // últimas mensagens (o banco guarda todas)
+    // Fila vazia com recomendações ligadas: as próximas que o Spotify do PC que escolhe a recomendação
+    // vai tocar (só para mostrar; quem decide continua sendo o Spotify dele). Não vai para o banco.
+    this.upNext = { forUri: null, items: [] };
   }
 
   // ---------- chat ----------
@@ -100,6 +103,7 @@ class Room {
       })),
       playback: this.playback,
       queue: this.queue,
+      upNext: this.upNextItems(),
       history: this.history.slice(-30),
       serverTime: now(),
     };
@@ -265,6 +269,34 @@ class Room {
     const ha = Number(hint && hint.at);
     const ok = playing && Number.isFinite(hp) && Number.isFinite(ha) && hp >= 0 && hp < 30000 && Math.abs(ha - now()) <= 3000;
     this.startItem(item, ok ? ha - hp : null);
+    return true;
+  }
+
+  // Prévia das recomendações: vale só para a música que está tocando, com a fila vazia.
+  upNextItems() {
+    const cur = this.playback.item && this.playback.item.uri;
+    if (this.settings.autoplay === false || this.queue.length || !cur || this.upNext.forUri !== cur) return [];
+    return this.upNext.items;
+  }
+
+  setUpNext(raw, forUri) {
+    const cur = this.playback.item && this.playback.item.uri;
+    if (!cur || forUri !== cur || !Array.isArray(raw)) return false;
+    const seen = new Set([cur]);
+    const items = [];
+    for (const r of raw.slice(0, 10)) {
+      const it = cleanItem(r, 'Recomendação do Spotify', '');
+      if (!it || seen.has(it.uri)) continue;
+      seen.add(it.uri);
+      it.auto = true;
+      items.push(it);
+      if (items.length >= 5) break;
+    }
+    const sig = (u) => u.forUri + '|' + u.items.map((i) => i.uri).join(',');
+    const next = { forUri: cur, items };
+    if (sig(next) === sig(this.upNext)) return false;
+    this.upNext = next;
+    this.changed();
     return true;
   }
 

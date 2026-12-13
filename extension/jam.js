@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.22.0
+// VERSION: 1.23.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.22.0';
+  const JAM_VERSION = '1.23.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1924,18 +1924,23 @@
   // Músicas que entram na fila do Spotify por fora (celular via Connect, outro PC, atalhos que não
   // passam pelo menu): a cada segundo, o que estiver na fila local vai para a Jam e sai da fila local.
   const takenQueue = new Set();
+  function spotifyNextTracks() {
+    const pa = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
+    const q = pa && pa._queue && pa._queue._queue;
+    return ((q && q.nextTracks) || []).filter((t) => t && t.contextTrack && /^spotify:(track|episode):/.test(t.contextTrack.uri || ''));
+  }
+  function itemFromNext(t) {
+    const md = t.contextTrack.metadata || {};
+    const artists = Object.keys(md).filter((k) => /^artist_name(:\d+)?$/.test(k)).sort().map((k) => md[k]).join(', ');
+    return { uri: t.contextTrack.uri, name: md.title || '', artists, image: spotifyImage(md.image_url || md.image_large_url), durationMs: Number(md.duration) || 0 };
+  }
   async function drainSpotifyQueue() {
     if (!inJam() || S.remote) return;
     const pa = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
-    const q = pa && pa._queue && pa._queue._queue;
-    const queued = ((q && q.nextTracks) || []).filter((t) => t.provider === 'queue' && t.contextTrack && /^spotify:(track|episode):/.test(t.contextTrack.uri || ''));
+    const queued = spotifyNextTracks().filter((t) => t.provider === 'queue');
     const fresh = queued.filter((t) => !takenQueue.has(t.contextTrack.uid));
     if (!fresh.length) return;
-    const items = fresh.map((t) => {
-      const md = t.contextTrack.metadata || {};
-      const artists = Object.keys(md).filter((k) => /^artist_name(:\d+)?$/.test(k)).sort().map((k) => md[k]).join(', ');
-      return { uri: t.contextTrack.uri, name: md.title || '', artists, image: spotifyImage(md.image_url || md.image_large_url), durationMs: Number(md.duration) || 0 };
-    });
+    const items = fresh.map(itemFromNext);
     for (const t of fresh) takenQueue.add(t.contextTrack.uid);
     send({ t: 'queue:add', items });
     try {
@@ -1945,6 +1950,31 @@
     }
   }
   setInterval(() => drainSpotifyQueue().catch(() => {}), 1000);
+
+  // Fila da Jam vazia com recomendações ligadas: o PC que escolhe a recomendação (o mesmo de
+  // autoplayLeader) mostra para a sala as próximas que o Spotify dele já separou. Só manda quando muda.
+  function shareUpNext() {
+    if (!inJam() || S.remote || !letAutoplay()) return;
+    const p = S.room.playback || {};
+    const cur = p.item && p.item.uri;
+    if (!cur || currentUri() !== cur) return;
+    const items = spotifyNextTracks()
+      .filter((t) => t.provider !== 'queue' && t.contextTrack.uri !== cur)
+      .slice(0, 5)
+      .map(itemFromNext);
+    const sig = cur + '|' + items.map((i) => i.uri).join(',');
+    if (sig === S.upNextSig) return;
+    const was = S.upNextSig;
+    S.upNextSig = sig;
+    if (!items.length && (!was || !was.startsWith(cur + '|'))) return; // nada novo para limpar
+    jlog('a seguir do Spotify', { n: items.length, providers: [...new Set(spotifyNextTracks().map((t) => t.provider))] });
+    send({ t: 'upnext', forUri: cur, items });
+  }
+  setInterval(() => {
+    try {
+      shareUpNext();
+    } catch (e) {}
+  }, 3000);
 
   if (!hookSpotifyQueue()) {
     const t = setInterval(() => hookSpotifyQueue() && clearInterval(t), 1000);
@@ -2365,6 +2395,15 @@
     return { txt: `${d > 0 ? '+' : ''}${Math.round(d)} ms`, color };
   }
   // play: botão redondo verde em cima da capa (aparece ao passar o mouse), como no Spotify.
+  // Abaixo da fila vazia: o que o Spotify do anfitrião vai emendar quando a música acabar.
+  function upNextHtml(r) {
+    const list = (r.upNext || []).filter((q) => q && q.uri);
+    return `<h3>A seguir <span class="muted" style="font-weight:400">· recomendações do Spotify</span></h3>${
+      list.length
+        ? list.map((q) => row({ ...q, addedBy: '' }, '')).join('')
+        : '<p class="muted small">Quando a música acabar, a Jam segue com uma recomendação do Spotify do anfitrião. Elas aparecem aqui assim que o Spotify escolher.</p>'
+    }`;
+  }
   function row(item, acts, play) {
     const img = `<img src="${esc(item.image)}" onerror="this.style.visibility='hidden'">`;
     return `<div class="row" data-id="${esc(item.id)}">
@@ -2657,7 +2696,7 @@
                   ? 'Use "Adicionar à fila" do Spotify (botão direito ou tecla Q), até pelo celular: a música vem para a Jam.'
                   : 'O anfitrião desligou adicionar músicas para convidados.'
               }</p>`
-        }`;
+        }${!r.queue.length && autoplayOn() && now ? upNextHtml(r) : ''}`;
     } else if (tab === 'match') {
       content = matchHtml();
     } else if (tab === 'lab' && S.account && S.account.dev) {
