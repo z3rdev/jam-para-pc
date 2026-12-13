@@ -332,19 +332,30 @@ fn enable_jam() -> Result<(), String> {
     }
 }
 
-fn apply(repair: bool) -> Result<(), String> {
-    if repair && backup_exists() {
-        return run_spicetify(&["-q", "restore", "backup", "apply"]).map(|_| ());
+/// O backup do Spicetify é de outra versão do Spotify (o Spotify se atualizou)?
+fn backup_outdated() -> bool {
+    let bv = fs::read_to_string(config_path()).ok().and_then(|c| parse_backup_version(&c));
+    match (spotify_file_version(), bv) {
+        (Some(s), Some(b)) => !same_spotify(&s, &b),
+        _ => false,
     }
-    let first = if backup_exists() {
-        run_spicetify(&["-q", "apply"])
+}
+fn apply(repair: bool) -> Result<(), String> {
+    const BACKUP_APPLY: &[&str] = &["-q", "backup", "apply"];
+    const RESTORE_BACKUP_APPLY: &[&str] = &["-q", "restore", "backup", "apply"];
+    const APPLY: &[&str] = &["-q", "apply"];
+    // Spotify atualizado: o backup é da versão antiga e o "restore" falha ("Spotify version and backup
+    // version are mismatched... run spicetify backup apply"). Aí o certo é fazer o backup de novo.
+    let order: [&[&str]; 2] = if !backup_exists() || backup_outdated() {
+        [BACKUP_APPLY, RESTORE_BACKUP_APPLY]
+    } else if repair {
+        [RESTORE_BACKUP_APPLY, BACKUP_APPLY]
     } else {
-        run_spicetify(&["-q", "backup", "apply"])
+        [APPLY, RESTORE_BACKUP_APPLY]
     };
-    match first {
+    match run_spicetify(order[0]) {
         Ok(_) => Ok(()),
-        // Comum depois que o Spotify atualiza: o backup antigo não serve mais.
-        Err(e1) => run_spicetify(&["-q", "restore", "backup", "apply"])
+        Err(e1) => run_spicetify(order[1])
             .map(|_| ())
             .map_err(|e2| format!("{e1}\n\nNa segunda tentativa:\n{e2}")),
     }
