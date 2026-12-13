@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.23.0
+// VERSION: 1.24.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.23.0';
+  const JAM_VERSION = '1.24.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -1875,11 +1875,21 @@
     return out;
   }
 
-  async function addUris(uris, playNext) {
+  // Músicas vão para a Jam na ordem em que a pessoa adicionou: os dados de cada uma são buscados em
+  // paralelo, mas o envio espera o das anteriores (antes, a que carregava primeiro entrava primeiro).
+  let addChain = Promise.resolve();
+  function inOrder(fn) {
+    addChain = addChain.then(fn).catch((e) => console.warn('[jam] adicionar à fila', e));
+    return addChain;
+  }
+  function addUris(uris, playNext) {
     if (!inJam()) return notify('Jam: entre ou crie uma Jam primeiro', true);
-    const items = await urisToItems(uris);
-    if (!items.length) return notify('Jam: nada para adicionar', true);
-    send({ t: 'queue:add', items, playNext: !!playNext });
+    const loading = urisToItems(uris).catch(() => []);
+    return inOrder(async () => {
+      const items = await loading;
+      if (!items.length) return notify('Jam: nada para adicionar', true);
+      send({ t: 'queue:add', items, playNext: !!playNext });
+    });
   }
 
   // ---------------- menu de contexto ----------------
@@ -1942,7 +1952,7 @@
     if (!fresh.length) return;
     const items = fresh.map(itemFromNext);
     for (const t of fresh) takenQueue.add(t.contextTrack.uid);
-    send({ t: 'queue:add', items });
+    inOrder(() => send({ t: 'queue:add', items }));
     try {
       await pa.removeFromQueue(fresh.map((t) => ({ uri: t.contextTrack.uri, uid: t.contextTrack.uid })));
     } catch (e) {

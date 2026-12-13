@@ -335,6 +335,35 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     assert.strictEqual(u.playback.item.name, 'Outra');
     assert.deepStrictEqual(u.snapshot().upNext, [], 'música nova: a prévia antiga some');
     console.log('prévia das próximas recomendações ok');
+    // Próxima com a fila vazia toca a primeira de "A seguir"; no fim natural, não
+    const v = new Room('TESTE5', 'x');
+    v.add(T('TOCANDOVV001', 200000, 'Tocando'), 'x');
+    v.setUpNext([T('SEGUIR000001', 1, 'S1'), T('SEGUIR000002', 1, 'S2')], v.playback.item.uri);
+    v.next('auto');
+    assert.strictEqual(v.playback.item.name, 'Tocando', 'fim natural: quem emenda é o Spotify do PC');
+    v.next();
+    assert.strictEqual(v.playback.item.name, 'S1', 'Próxima com a fila vazia toca a primeira recomendação');
+    assert(v.playback.playing && v.playback.item.auto);
+    assert.deepStrictEqual(v.snapshot().upNext, [], 'a prévia antiga some com a música nova');
+    v.next();
+    assert.strictEqual(v.playback.item.name, 'S1', 'sem prévia nova, Próxima não faz nada');
+    console.log('Próxima com a fila vazia toca a recomendação ok');
+    // ordem da fila: quem adicionou primeiro toca primeiro, também no "Tocar a seguir"
+    const o = new Room('TESTE6', 'x');
+    o.add(T('ORDEMTOCA001', 200000, 'Tocando'), 'x');
+    o.add(T('ORDEMFILA001', 1, 'F1'), 'x');
+    o.add(T('ORDEMFILA002', 1, 'F2'), 'x');
+    o.add(T('ORDEMNEXT001', 1, 'N1'), 'x', { playNext: true });
+    o.add(T('ORDEMNEXT002', 1, 'N2'), 'x', { playNext: true });
+    o.add(T('ORDEMFILA003', 1, 'F3'), 'x');
+    assert.deepStrictEqual(o.queue.map((q) => q.name), ['N1', 'N2', 'F1', 'F2', 'F3'], '"a seguir" na ordem de quem pediu, antes do resto');
+    o.next();
+    o.add(T('ORDEMNEXT003', 1, 'N3'), 'x', { playNext: true });
+    assert.deepStrictEqual(o.queue.map((q) => q.name), ['N2', 'N3', 'F1', 'F2', 'F3']);
+    o.move(o.queue[3].id, 0);
+    o.add(T('ORDEMNEXT004', 1, 'N4'), 'x', { playNext: true });
+    assert.deepStrictEqual(o.queue.map((q) => q.name), ['F2', 'N2', 'N3', 'N4', 'F1', 'F3'], 'mudar de lugar à mão vale, e o próximo a seguir entra depois do último a seguir');
+    console.log('ordem da fila ok');
     // sem repetidas
     const d = new Room('TESTE2', 'x');
     d.add(T('TOCANDO00001', 10000, 'Tocando'), 'x');

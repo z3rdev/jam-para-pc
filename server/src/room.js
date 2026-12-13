@@ -241,7 +241,13 @@ class Room {
   next(reason) {
     const p0 = this.playback;
     const endAt = p0.item && p0.playing && p0.item.durationMs ? p0.at + (p0.item.durationMs - p0.positionMs) : null;
-    const item = this.queue.shift() || null;
+    let item = this.queue.shift() || null;
+    // Fila vazia e alguém apertou Próxima: toca a primeira de "A seguir" (a prévia das recomendações
+    // do Spotify). No fim natural da faixa quem emenda continua sendo o Spotify do PC que escolhe.
+    if (!item && reason !== 'auto') {
+      const rec = this.upNextItems()[0];
+      if (rec) item = { ...rec, id: newId() };
+    }
     if (!item) {
       // Fila acabou: para no fim da faixa atual.
       if (this.playback.item) {
@@ -350,8 +356,14 @@ class Room {
     const item = cleanItem(raw, addedBy, uid);
     if (!item) return null;
     if (this.queue.some((q) => q.uri === item.uri)) return null; // já está na fila
-    if (playNext) this.queue.unshift(item);
-    else this.queue.push(item);
+    if (playNext) {
+      // "Tocar a seguir": entra depois das outras que também foram "a seguir" (quem pediu antes toca
+      // antes) e um lote de várias músicas mantém a ordem dele.
+      item.next = true;
+      let last = -1;
+      this.queue.forEach((q, i) => q.next && (last = i));
+      this.queue.splice(last + 1, 0, item);
+    } else this.queue.push(item);
     // Se nada está tocando, começa já.
     if (!this.playback.item) this.next();
     else this.changed();
@@ -369,6 +381,7 @@ class Room {
     const idx = this.queue.findIndex((q) => q.id === id);
     if (idx < 0) return;
     const [item] = this.queue.splice(idx, 1);
+    delete item.next; // mudou de lugar à mão: a ordem escolhida vale
     const dest = Math.max(0, Math.min(this.queue.length, Number(to) || 0));
     this.queue.splice(dest, 0, item);
     this.changed();
