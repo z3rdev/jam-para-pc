@@ -8,8 +8,8 @@
 
 Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, direto no Spotify Desktop.
 
-[![Versão da extensão](https://img.shields.io/badge/extensão-1.21.1-1db954?style=flat-square)](extension/jam.js)
-[![Instalador](https://img.shields.io/badge/instalador-1.4.0-1db954?style=flat-square)](installer/)
+[![Versão da extensão](https://img.shields.io/badge/extensão-1.22.0-1db954?style=flat-square)](extension/jam.js)
+[![Instalador](https://img.shields.io/badge/instalador-1.5.0-1db954?style=flat-square)](installer/)
 [![Node](https://img.shields.io/badge/node-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](server/)
 [![Spicetify](https://img.shields.io/badge/Spicetify-extensão-ff6b6b?style=flat-square)](https://spicetify.app)
 [![Tauri](https://img.shields.io/badge/Tauri-2-24c8db?style=flat-square&logo=tauri&logoColor=white)](installer/)
@@ -59,7 +59,8 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 - **Sem Spotify:** baixa o instalador oficial (`download.scdn.co`), confere se a assinatura digital é da Spotify AB e instala.
 - **Com o Spotify da Microsoft Store:** oferece trocar pela versão do site.
 - **Depois:** espera o login, instala o Spicetify, baixa a extensão mais nova do servidor, ativa e aplica.
-- **Reparar:** resolve quando a Jam some depois de uma atualização do Spotify.
+- **Reparo automático:** o Spotify se atualiza sozinho e isso apaga o Spicetify. A cada 15 min uma tarefa agendada do Windows (só do seu usuário, sem administrador) confere se o Spotify mudou de versão e, se mudou, atualiza o Spicetify, reinstala a Jam e aplica. O registro fica em `%LOCALAPPDATA%\JamParaPC\reparo.log`.
+- **Reparar:** o mesmo, na hora, pelo botão.
 
 </details>
 
@@ -84,7 +85,7 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 </details>
 
 > [!WARNING]
-> O Spicetify modifica o cliente do Spotify. É muito usado, mas não é oficial e pode quebrar quando o Spotify atualiza. Nesse caso, use **Reparar** no instalador ou rode `spicetify backup apply`.
+> O Spicetify modifica o cliente do Spotify. É muito usado, mas não é oficial e pode quebrar quando o Spotify atualiza. O instalador repara sozinho em até 15 min (ou na hora, pelo botão **Reparar**). Sem o instalador, rode `spicetify backup apply`.
 
 ## 🧠 Como funciona
 
@@ -177,7 +178,7 @@ O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; 
 
 - **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de [extension/jam.js](extension/jam.js). Suba os dois a cada mudança e publique. Quem estiver com a versão velha vê o aviso **"Versão nova da Jam"**.
 - **Instalador:** `version` em [Cargo.toml](installer/src-tauri/Cargo.toml).
-- `GET /version` → `{"extension":"1.21.1","installer":"1.4.0"}`
+- `GET /version` → `{"extension":"1.22.0","installer":"1.5.0"}`
 
 ## 🗂️ Estrutura
 

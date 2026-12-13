@@ -537,7 +537,12 @@ fn run_install(app: &AppHandle, repair: bool, swap_store: bool) -> Result<String
 
     step!("spicetify", "Instalando o Spicetify…", {
         match spicetify_version() {
-            Some(v) => Ok(format!("Spicetify {v} já instalado")),
+            // Spotify novo costuma precisar de Spicetify novo (o que antes era reinstalar na mão).
+            Some(v) => match update_spicetify_if_needed() {
+                Ok(Some(n)) => Ok(format!("Spicetify atualizado: {v} → {n}")),
+                Ok(None) => Ok(format!("Spicetify {v} já instalado")),
+                Err(e) => Ok(format!("Spicetify {v} (não consegui atualizar: {e})")),
+            },
             None => install_spicetify().map(|v| format!("Spicetify {v} instalado")),
         }
     });
@@ -549,7 +554,13 @@ fn run_install(app: &AppHandle, repair: bool, swap_store: bool) -> Result<String
     step!(
         "apply",
         if repair { "Reparando o Spotify…" } else { "Aplicando no Spotify (ele vai reiniciar)…" },
-        apply(repair).map(|_| "Aplicado. O Spotify reiniciou com a Jam.".to_string())
+        apply(repair).map(|_| {
+            let _ = fs::remove_file(jam_local_dir().join("reparo.json"));
+            match setup_auto_repair() {
+                Ok(()) => "Aplicado. O Spotify reiniciou com a Jam. Reparo automático ligado: se uma atualização do Spotify apagar a Jam, ela volta sozinha.".to_string(),
+                Err(e) => format!("Aplicado. O Spotify reiniciou com a Jam. (Reparo automático não ligou: {e})"),
+            }
+        })
     );
 
     Ok("ok".into())
@@ -574,10 +585,166 @@ async fn remove() -> Result<(), String> {
         }
         let _ = fs::remove_file(ext_path());
         let _ = fs::remove_dir_all(app_dir());
+        remove_auto_repair();
         run_spicetify(&["-q", "apply"]).map(|_| ())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+// ---------------- reparo automático ----------------
+// O Spotify se atualiza sozinho e a atualização apaga o Spicetify (a Jam some). Uma tarefa agendada do
+// Windows, só deste usuário e sem administrador, roda uma cópia deste EXE com --reparo-automatico a cada
+// 15 min. Se a versão do Spotify não é a do backup do Spicetify, atualiza o Spicetify (versão nova do
+// Spotify costuma precisar), reinstala a extensão e aplica: o que antes era rodar
+// "spicetify backup apply" (ou reinstalar o Spicetify) na mão. Tudo certo: sai na hora, sem log.
+const AUTO_REPAIR_ARG: &str = "--reparo-automatico";
+const TASK_NAME: &str = "JamParaPC\\Reparo";
+const MAX_REPAIR_TRIES: u64 = 3; // por versão do Spotify: se não der, não fica reiniciando o Spotify
+
+fn jam_local_dir() -> PathBuf {
+    env_dir("LOCALAPPDATA").join("JamParaPC")
+}
+fn auto_repair_exe() -> PathBuf {
+    jam_local_dir().join("jam-instalador.exe")
+}
+
+fn spotify_file_version() -> Option<String> {
+    let script = format!("(Get-Item -LiteralPath {}).VersionInfo.ProductVersion", ps_quote(&spotify_exe()));
+    powershell(&script).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Versão do Spotify guardada pelo backup do Spicetify: "[Backup]" → "version = 1.3.12.2781.g1dd5c".
+fn parse_backup_version(ini: &str) -> Option<String> {
+    let mut in_backup = false;
+    for l in ini.lines() {
+        let t = l.trim();
+        if t.starts_with('[') {
+            in_backup = t.eq_ignore_ascii_case("[Backup]");
+            continue;
+        }
+        if in_backup {
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim() == "version" {
+                    let v = v.trim();
+                    return (!v.is_empty()).then(|| v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// O backup é desta versão do Spotify? ("1.3.12.2781.g1dd5c" é do Spotify.exe "1.3.12.2781")
+fn same_spotify(file_ver: &str, backup_ver: &str) -> bool {
+    backup_ver == file_ver || backup_ver.starts_with(&format!("{file_ver}."))
+}
+
+/// "2026-12-12 21:20:05" (UTC) sem biblioteca de datas.
+fn fmt_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil_from_days
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Junta ao log do reparo (%LOCALAPPDATA%\JamParaPC\reparo.log), guardando só o fim.
+fn repair_log(msg: &str) {
+    let f = jam_local_dir().join("reparo.log");
+    let _ = fs::create_dir_all(jam_local_dir());
+    let mut old = fs::read_to_string(&f).unwrap_or_default();
+    if old.len() > 64_000 {
+        let cut = old.len() - 32_000;
+        let cut = (cut..old.len()).find(|&i| old.is_char_boundary(i)).unwrap_or(old.len());
+        old = old[cut..].to_string();
+    }
+    let _ = fs::write(&f, format!("{old}{} UTC  {msg}\n", fmt_utc(now_secs() as i64)));
+}
+
+/// Baixa o Spicetify mais novo se o instalado for mais velho. Some(versão nova) se atualizou.
+fn update_spicetify_if_needed() -> Result<Option<String>, String> {
+    let cur = spicetify_version().unwrap_or_default();
+    let latest = latest_spicetify_version();
+    if !cur.is_empty() && !newer(&latest, &cur) {
+        return Ok(None);
+    }
+    install_spicetify().map(Some)
+}
+
+fn auto_repair() -> Result<String, String> {
+    if !spotify_exe().exists() || !spicetify_exe().exists() || !jam_enabled() {
+        return Ok(String::new()); // Jam não instalada (ou removida): nada a fazer
+    }
+    let Some(sv) = spotify_file_version() else {
+        return Ok(String::new());
+    };
+    let bv = fs::read_to_string(config_path()).ok().and_then(|c| parse_backup_version(&c)).unwrap_or_default();
+    if !bv.is_empty() && same_spotify(&sv, &bv) && ext_path().exists() {
+        return Ok(String::new()); // tudo certo
+    }
+    let state_f = jam_local_dir().join("reparo.json");
+    let st: serde_json::Value = fs::read_to_string(&state_f)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let tries = if st["spotify"].as_str() == Some(sv.as_str()) { st["tentativas"].as_u64().unwrap_or(0) } else { 0 };
+    if tries >= MAX_REPAIR_TRIES {
+        return Ok(String::new()); // já tentou: espera o Reparar na mão ou outra versão do Spotify
+    }
+    let _ = fs::create_dir_all(jam_local_dir());
+    let _ = fs::write(&state_f, serde_json::json!({ "spotify": sv, "tentativas": tries + 1 }).to_string());
+    let bshow = if bv.is_empty() { "nenhum" } else { bv.as_str() };
+    repair_log(&format!("Spotify {sv}, backup do Spicetify {bshow}: reparando (tentativa {})", tries + 1));
+    match update_spicetify_if_needed() {
+        Ok(Some(v)) => repair_log(&format!("Spicetify atualizado para {v}")),
+        Ok(None) => {}
+        Err(e) => repair_log(&format!("não consegui atualizar o Spicetify: {e}")),
+    }
+    if let Err(e) = install_jam_file() {
+        repair_log(&format!("extensão: {e} (fica a que já estava)"));
+    }
+    enable_jam()?;
+    apply(true)?;
+    Ok(format!("reparado: Spotify {sv} com a Jam de volta"))
+}
+
+/// Liga o reparo automático: copia este EXE para %LOCALAPPDATA%\JamParaPC e cria a tarefa agendada.
+fn setup_auto_repair() -> Result<(), String> {
+    let me = env::current_exe().map_err(|e| e.to_string())?;
+    let dest = auto_repair_exe();
+    fs::create_dir_all(jam_local_dir()).map_err(|e| e.to_string())?;
+    let same = fs::canonicalize(&me).ok().is_some_and(|a| fs::canonicalize(&dest).ok() == Some(a));
+    if !same {
+        // a cópia pode estar rodando um reparo agora: aí fica a anterior
+        if let Err(e) = fs::copy(&me, &dest) {
+            if !dest.exists() {
+                return Err(format!("não consegui copiar o instalador: {e}"));
+            }
+        }
+    }
+    let tr = format!("\"{}\" {AUTO_REPAIR_ARG}", dest.display());
+    let out = no_window(Command::new("schtasks").args(["/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", TASK_NAME, "/TR", &tr]))
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+fn remove_auto_repair() {
+    let _ = no_window(Command::new("schtasks").args(["/Delete", "/F", "/TN", TASK_NAME])).stdin(Stdio::null()).output();
+    let _ = fs::remove_file(jam_local_dir().join("reparo.json"));
 }
 
 // ---------------- relógio do PC ----------------
@@ -803,6 +970,15 @@ fn open_link(which: String) -> Result<(), String> {
 }
 
 fn main() {
+    if env::args().any(|a| a == AUTO_REPAIR_ARG) {
+        // Rodado pela tarefa agendada: sem janela, só confere e repara se precisar.
+        match auto_repair() {
+            Ok(m) if !m.is_empty() => repair_log(&m),
+            Ok(_) => {}
+            Err(e) => repair_log(&format!("falhou: {e}")),
+        }
+        return;
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![status, install, remove, join, open_link, clock, fix_clock, get_server, set_server])
         .run(tauri::generate_context!())
@@ -852,6 +1028,33 @@ mod tests {
         let antigo = "return LS.get(KEY('server')) || 'wss://velho.com';";
         assert_eq!(with_server(antigo, "wss://meu.com"), "return LS.get(KEY('server')) || 'wss://meu.com';");
         assert!(with_server(EMBEDDED_JAM, "wss://meu.com").contains("const DEFAULT_SERVER = 'wss://meu.com'"));
+    }
+
+    #[test]
+    fn versao_do_backup_do_spicetify() {
+        let ini = "[Setting]\nversion = 9\n\n[Backup]\nversion = 1.3.12.2781.g1dd5c2566d12\nwith    = 2.46.7\n";
+        assert_eq!(parse_backup_version(ini).as_deref(), Some("1.3.12.2781.g1dd5c2566d12"));
+        assert_eq!(parse_backup_version("[Backup]\nversion =\n"), None);
+        assert_eq!(parse_backup_version("[Setting]\nversion = 1\n"), None);
+        assert!(same_spotify("1.3.12.2781", "1.3.12.2781.g1dd5c2566d12"));
+        assert!(!same_spotify("1.3.13.2972", "1.3.12.2781.g1dd5c2566d12"));
+        assert!(!same_spotify("1.3.1", "1.3.12.2781.g1dd5c2566d12"));
+    }
+
+    #[test]
+    #[ignore] // só lê este PC: cargo test -- --ignored --nocapture
+    fn diagnostico_do_reparo() {
+        let sv = spotify_file_version();
+        let bv = fs::read_to_string(config_path()).ok().and_then(|c| parse_backup_version(&c));
+        let ok = matches!((&sv, &bv), (Some(s), Some(b)) if same_spotify(s, b));
+        println!("Spotify.exe {sv:?} | backup {bv:?} | jam ativa {} | precisa reparar: {}", jam_enabled(), !ok);
+    }
+
+    #[test]
+    fn data_legivel() {
+        assert_eq!(fmt_utc(0), "1970-01-01 00:00:00");
+        assert_eq!(fmt_utc(1_796_605_893), "2026-12-07 01:11:33");
+        assert_eq!(fmt_utc(1_835_438_400), "2028-02-29 12:00:00");
     }
 
     #[test]

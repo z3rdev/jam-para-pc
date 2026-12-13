@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.21.2
+// VERSION: 1.22.0
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.21.2';
+  const JAM_VERSION = '1.22.0';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -228,6 +228,83 @@
     cfg.savedJams = list;
   }
 
+  // ---------------- relógio que não dorme em segundo plano ----------------
+  // Com o Spotify minimizado ou atrás de outras janelas, o Chromium dele freia os timers da página (até
+  // 1 vez por minuto): o laço de sincronia, o início agendado e o "segura no 0:00" atrasavam, o PC
+  // dessincronizava e, ao voltar, confundia a diferença com um pulo da pessoa e mandava para a sala.
+  // Timers de um Web Worker não são freados; se o worker não puder ser criado, usa os timers normais.
+  const BgTimer = (() => {
+    let w = null;
+    let seq = 0;
+    const cbs = new Map();
+    const native = (id, c) => {
+      c.native = c.rep ? setInterval(c.fn, c.ms) : setTimeout(() => (cbs.delete(id), c.fn()), c.ms);
+    };
+    const fallback = (why) => {
+      if (!w) return;
+      try {
+        w.terminate();
+      } catch {}
+      w = null;
+      jlog('relógio em segundo plano', { modo: 'timers normais', motivo: why });
+      for (const [id, c] of cbs) native(id, c);
+    };
+    try {
+      const src =
+        'const t=new Map();onmessage=(e)=>{const[k,id,ms]=e.data;' +
+        'if(k==="s")t.set(id,setTimeout(()=>{t.delete(id);postMessage(id)},ms));' +
+        'else if(k==="i")t.set(id,setInterval(()=>postMessage(id),ms));' +
+        'else{clearTimeout(t.get(id));clearInterval(t.get(id));t.delete(id)}}';
+      w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      w.onmessage = (e) => {
+        const c = cbs.get(e.data);
+        if (!c) return;
+        if (!c.rep) cbs.delete(e.data);
+        try {
+          c.fn();
+        } catch (err) {
+          console.error('[Jam]', err);
+        }
+      };
+      w.onerror = () => fallback('erro no worker');
+    } catch (e) {
+      w = null;
+      setTimeout(() => jlog('relógio em segundo plano', { modo: 'timers normais', motivo: String((e && e.message) || e) }), 0);
+    }
+    const add = (fn, ms, rep) => {
+      const id = 'j' + ++seq;
+      const c = { fn, ms: Math.max(0, ms || 0), rep };
+      cbs.set(id, c);
+      if (w) w.postMessage([rep ? 'i' : 's', id, c.ms]);
+      else native(id, c);
+      return id;
+    };
+    return {
+      worker: () => !!w,
+      timeout: (fn, ms) => add(fn, ms, false),
+      interval: (fn, ms) => add(fn, ms, true),
+      clear(id) {
+        const c = id && cbs.get(id);
+        if (!c) return;
+        cbs.delete(id);
+        if (c.native) {
+          clearTimeout(c.native);
+          clearInterval(c.native);
+        } else if (w) w.postMessage(['c', id]);
+      },
+    };
+  })();
+  // Ciclo atrasado (timers freados) ou janela que acabou de voltar: a posição local pode estar velha.
+  // Nesse intervalo o PC só se corrige sozinho e não manda pulo/pausa/troca de música para a sala.
+  const quietSync = () => Date.now() < (S.quietUntil || 0);
+  document.addEventListener('visibilitychange', () => {
+    jlog('janela do Spotify', { oculta: document.hidden });
+    if (!document.hidden) {
+      S.quietUntil = Math.max(S.quietUntil || 0, Date.now() + 2000);
+      S.lastTick = {};
+    }
+  });
+
   const serverNow = () => Date.now() + S.clockOffset;
 
   // Posição do player. Em outro aparelho (Spotify Connect) o Spotify estima a posição com o
@@ -329,7 +406,7 @@
       jlog('desconectado', { code: ev && ev.code, retryMs: S.reconnectDelay });
       S.connected = false;
       render();
-      setTimeout(connect, S.reconnectDelay);
+      BgTimer.timeout(connect, S.reconnectDelay);
       S.reconnectDelay = Math.min(S.reconnectDelay * 2, 15000);
     };
     ws.onerror = () => {};
@@ -374,12 +451,12 @@
   // Mede várias vezes e usa a amostra com menor RTT: é a que tem menos incerteza.
   function burstClockSync() {
     let n = 0;
-    const iv = setInterval(() => {
+    const iv = BgTimer.interval(() => {
       send({ t: 'ping', c: Date.now() });
-      if (++n >= 10) clearInterval(iv);
+      if (++n >= 10) BgTimer.clear(iv);
     }, 150);
   }
-  setInterval(() => S.connected && send({ t: 'ping', c: Date.now() }), 5000);
+  BgTimer.interval(() => S.connected && send({ t: 'ping', c: Date.now() }), 5000);
 
   function onPong(msg) {
     const t1 = Date.now();
@@ -694,7 +771,7 @@
   // Uns 250 ms antes da faixa acabar, a Jam mesma carrega a próxima da fila. Assim o Spotify não escolhe
   // outra música sozinho e ninguém precisa pausar/esperar: o servidor começa a próxima no instante do fim.
   function scheduleLocalEnd() {
-    clearTimeout(S.endTimer);
+    BgTimer.clear(S.endTimer);
     S.endTimer = null;
     const p = S.room && S.room.playback;
     if (!p || !p.playing || !p.item || !p.item.durationMs || S.remote) return;
@@ -704,7 +781,7 @@
     const fireIn = endServer - serverNow() - 250;
     if (fireIn < -1500 || fireIn > 3600e3) return;
     const id = p.item.id;
-    S.endTimer = setTimeout(() => {
+    S.endTimer = BgTimer.timeout(() => {
       if (!inJam() || S.remote) return;
       const r = S.room.playback;
       const q = S.room.queue[0];
@@ -790,7 +867,7 @@
       // A Jam já carregou a próxima (fim da faixa pelo relógio do próprio player): espera o servidor trocar.
       if (p.playing && nextQ && localUri === nextQ.uri && S.preloaded === nextQ.uri && Date.now() - S.loadingSince < 10000) return;
       // Fila acabou e o Spotify deste PC emendou uma recomendação: ela vira a música da Jam.
-      if (letAutoplay() && roomEnded() && localUri && !S.loadingUri) {
+      if (letAutoplay() && roomEnded() && localUri && !S.loadingUri && !quietSync()) {
         sendAutoplay();
         return;
       }
@@ -857,9 +934,9 @@
       // ciclo seguisse outro caminho, o início se perdia e a música entrava ~1 s atrasada). Na hora ele
       // confere se a sala ainda é a mesma.
       if (S.startTimerKey === startKey) return;
-      clearTimeout(S.startTimer);
+      BgTimer.clear(S.startTimer);
       S.startTimerKey = startKey;
-      S.startTimer = setTimeout(() => {
+      S.startTimer = BgTimer.timeout(() => {
         S.startTimerKey = null;
         const r = inJam() && !S.remote && S.room.playback;
         if (!r || !r.playing || !r.item || `${r.item.id}|${r.at}|${r.positionMs}` !== startKey || currentUri() !== r.item.uri) return; // a sala mudou: o laço decide
@@ -879,7 +956,7 @@
       if (left < 1500) {
         S.preloadFor = p.item.id;
         const itemId = p.item.id;
-        setTimeout(() => {
+        BgTimer.timeout(() => {
           const r = S.room && S.room.playback;
           const q = S.room && S.room.queue[0];
           if (inJam() && !S.remote && r && r.item && r.item.id === itemId && q && currentUri() === r.item.uri) {
@@ -894,7 +971,7 @@
       if (left < 1500) {
         S.preloadFor = p.item.id;
         const itemId = p.item.id;
-        setTimeout(() => {
+        BgTimer.timeout(() => {
           const r = S.room && S.room.playback;
           if (inJam() && !S.remote && r && r.item && r.item.id === itemId && !S.room.queue.length && !letAutoplay() && currentUri() === r.item.uri && P.isPlaying()) localPause();
         }, Math.max(0, left - 200));
@@ -911,7 +988,7 @@
     if (!P.isPlaying()) {
       // Parou sem a Jam mandar (e não é o fim da faixa): foi a pessoa. Pausa para todos.
       const nearEnd = dur && expected >= dur - 2000;
-      if (S.wasPlaying && !ourIntent(false, 4000) && !nearEnd && Date.now() - S.loadingSince > 4000) {
+      if (S.wasPlaying && !ourIntent(false, 4000) && !nearEnd && !quietSync() && Date.now() - S.loadingSince > 4000) {
         S.wasPlaying = false;
         send({ t: 'cmd', op: 'pause', pos: Math.round(progress()), at: Math.round(serverNow()) });
         return;
@@ -930,6 +1007,7 @@
     // tick anterior: no celular o player às vezes some por um instante e o pulo se perderia.
     if (
       Math.abs(drift) > 2500 &&
+      !quietSync() &&
       Date.now() >= S.guardUntil &&
       Date.now() - S.lastSeekAt > 3000 &&
       Date.now() - S.loadingSince > 4000 &&
@@ -1017,23 +1095,32 @@
     const id = p.item.id;
     const startAt = p.at;
     const until = Date.now() + 4000;
-    clearInterval(S.holdTimer);
-    S.holdTimer = setInterval(() => {
+    BgTimer.clear(S.holdTimer);
+    S.holdTimer = BgTimer.interval(() => {
       const r = S.room && S.room.playback;
       if (!inJam() || S.remote || !r || !r.item || r.item.id !== id || r.at !== startAt || !r.playing || Date.now() > until || serverNow() > startAt - 120) {
-        clearInterval(S.holdTimer);
+        BgTimer.clear(S.holdTimer);
         return;
       }
       if (currentUri() === r.item.uri && P.isPlaying()) {
-        clearInterval(S.holdTimer);
+        BgTimer.clear(S.holdTimer);
         jlog('segura o início', { faltamMs: Math.round(startAt - serverNow()), pos: Math.round(progress()) });
         localPause();
       }
     }, 40);
   }
 
-  // Loop de correção.
-  setInterval(() => {
+  // Loop de correção (no relógio do worker: não dorme com o Spotify em segundo plano).
+  BgTimer.interval(() => {
+    const now = Date.now();
+    const gap = now - (S.lastLoopAt || now);
+    S.lastLoopAt = now;
+    if (gap > 1500) {
+      // Timers freados mesmo assim: a comparação com o ciclo anterior não vale e nada vai para a sala.
+      S.quietUntil = now + 3000;
+      S.lastTick = {};
+      jlog('ciclo atrasado', { intervaloMs: gap, oculta: document.hidden, worker: BgTimer.worker() });
+    }
     checkDevice();
     watchTimestamps();
     // A cada 4 ciclos (2 s) vão também as métricas do Jam Sync Lab, mesmo pausado ou em outro aparelho.
@@ -1418,7 +1505,7 @@
       formato: 'jam-sync-lab-log/1',
       geradoEm: iso(Date.now()),
       fusoHorario: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      app: { extensao: JAM_VERSION, spotify, navegador: navigator.userAgent, servidor: cfg.server },
+      app: { extensao: JAM_VERSION, spotify, navegador: navigator.userAgent, servidor: cfg.server, relogioWorker: BgTimer.worker() },
       eu: { uid: cfg.uid, conta: S.account ? S.account.username : null, nome: myName(), aparelho: S.device || null, remoto: !!S.remote },
       sala: {
         codigo: r.code || null,
@@ -1606,9 +1693,13 @@
   function detectUserSeek() {
     const t = Date.now();
     const p = progress();
+    const uri = currentUri();
     const last = S.lastTick;
-    S.lastTick = { t, p };
-    if (!last.t || t < S.guardUntil || !S.room.playback.playing || !P.isPlaying() || nearRoomEnd(3000)) return;
+    S.lastTick = { t, p, uri };
+    // Só compara com o ciclo anterior se ele foi há pouco e na mesma música (antes, depois de um ciclo
+    // atrasado com troca de faixa no meio, o "pulo" de minutos virava um seek para a sala inteira).
+    if (!last.t || last.uri !== uri || t - last.t > 1500 || quietSync()) return;
+    if (t < S.guardUntil || !S.room.playback.playing || !P.isPlaying() || nearRoomEnd(3000)) return;
     if (currentUri() !== (S.room.playback.item && S.room.playback.item.uri)) return;
     const jump = p - last.p - (t - last.t);
     if (Math.abs(jump) > 2000) {
@@ -1655,8 +1746,14 @@
       return;
     }
     // Fila acabou e o Spotify emendou uma recomendação: neste PC (o "líder") ela vira a música da Jam.
-    if (letAutoplay() && roomEnded() && !S.loadingUri && sendAutoplay()) return;
+    if (letAutoplay() && roomEnded() && !S.loadingUri && !quietSync() && sendAutoplay()) return;
     if (Date.now() < S.guardUntil) return;
+    // Ciclo atrasado (Spotify em segundo plano com timers freados): a troca pode ser o Spotify emendando
+    // outra música sozinho. Não vira escolha para a sala; o laço puxa de volta para a música da Jam.
+    if (quietSync()) {
+      jlog('troca de música ignorada', { uri, motivo: 'ciclo atrasado' });
+      return applySync(true);
+    }
     // A fila acabou há pouco e o Spotify tocou uma recomendação sozinho: não é escolha de ninguém.
     if (!p.playing && p.item && p.item.durationMs && p.positionMs >= p.item.durationMs - 1500 && serverNow() - p.at < 8000) return;
     // Troca automática no fim da faixa: deixa o servidor decidir a próxima.
