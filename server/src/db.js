@@ -176,6 +176,16 @@ async function insertUser(u) {
   });
 }
 
+async function updateUserPassword(uid, passHash) {
+  if (!knex) return;
+  await knex('jam_users').where({ uid }).update({ pass_hash: passHash });
+}
+
+async function deleteUserSessions(uid) {
+  if (!knex) return;
+  await knex('jam_sessions').where({ user_uid: uid }).del();
+}
+
 async function updateUserAvatar(uid, avatar) {
   if (!knex) return;
   await knex('jam_users').where({ uid }).update({ avatar: avatar ? JSON.stringify(avatar) : null });
@@ -237,6 +247,8 @@ module.exports = {
   deleteMessages,
   loadUsers,
   insertUser,
+  updateUserPassword,
+  deleteUserSessions,
   updateUserAvatar,
   loadSessions,
   loadDevUids,

@@ -101,6 +101,20 @@ async function login(username, password) {
   return { user, token: await newSession(user) };
 }
 
+// Senha esquecida (não há e-mail): o dono do servidor troca pelo comando src/nova-senha.js.
+// Derruba as sessões abertas dessa conta: os PCs entram de novo com a senha nova.
+async function resetPassword(username, password) {
+  const user = typeof username === 'string' ? byName.get(username.toLowerCase()) : null;
+  if (!user) return { code: 'notfound', error: 'Não existe conta com esse usuário.' };
+  if (!validPassword(password)) return { code: 'invalid', error: 'A senha precisa de pelo menos 8 caracteres.' };
+  const passHash = await hashPassword(password);
+  await db.updateUserPassword(user.uid, passHash);
+  await db.deleteUserSessions(user.uid);
+  user.passHash = passHash;
+  for (const [h, s] of sessions) if (s.userUid === user.uid) sessions.delete(h);
+  return { user };
+}
+
 function userFromToken(token) {
   if (typeof token !== 'string' || token.length < 20 || token.length > 100) return null;
   const s = sessions.get(sha(token));
@@ -171,4 +185,4 @@ function setDevForTest(uid, on) {
 }
 const byUidGet = (uid) => byUid.get(uid) || null;
 
-module.exports = { init, register, login, logout, userFromToken, guestName, setAvatar, publicUser, byUid: byUidGet, validUsername, refreshDevs, setDevForTest };
+module.exports = { init, register, login, logout, resetPassword, userFromToken, guestName, setAvatar, publicUser, byUid: byUidGet, validUsername, refreshDevs, setDevForTest };

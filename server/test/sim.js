@@ -600,8 +600,24 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     await sleep(1500);
     assert(intruso.msgs.some((m) => m.t === 'error' && m.code === 'limit'), 'tentativas demais por IP são recusadas');
     authByIp.clear();
+    // esqueci a senha: o dono troca pelo src/nova-senha.js (accounts.resetPassword)
+    assert.strictEqual((await accounts.resetPassword('ninguem', 'senha-nova-123')).code, 'notfound');
+    assert.strictEqual((await accounts.resetPassword('jota', 'curta')).code, 'invalid', 'senha nova também precisa de 8 caracteres');
+    const rp = await accounts.resetPassword('JOTA', 'senha-nova-123');
+    assert.strictEqual(rp.user.uid, accUid, 'troca a senha da conta certa');
+    pc3.send({ t: 'account:me', token: acc2.token });
+    await sleep(50);
+    assert.strictEqual(last(pc3, 'account').user, null, 'trocar a senha derruba as sessões abertas');
+    pc3.send({ t: 'account:login', username: 'Jota', password: 'senha-forte-1', key: pc3.key });
+    await sleep(300);
+    assert.strictEqual(last(pc3, 'error').code, 'badlogin', 'a senha antiga não vale mais');
+    pc3.send({ t: 'account:login', username: 'Jota', password: 'senha-nova-123', key: pc3.key });
+    await sleep(300);
+    assert.strictEqual(last(pc3, 'account').user.uid, accUid, 'entra com a senha nova');
+    authByIp.clear();
     for (const c of [pc1, pc2, pc3, intruso]) c.ws.close();
     console.log('contas: criar, nome único, outro PC, token, foto, sair e limite de tentativas ok');
+    console.log('contas: senha nova pelo dono do servidor ok');
   }
 
   // Jam Match: compatibilidade e músicas em comum, só com o que é em comum
