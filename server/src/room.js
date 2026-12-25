@@ -23,9 +23,17 @@ const PERMS = {
   chat: true, // mandar mensagens
 };
 
-function cleanItem(raw, addedBy, addedByUid) {
+// Serviço de música da sala: cada sala é de um só, escolhido por quem cria, e só aceita músicas dele.
+const SERVICES = {
+  spotify: { name: 'Spotify', uri: /^spotify:(track|episode):[A-Za-z0-9]{10,40}$/ },
+  ytmusic: { name: 'YouTube Music', uri: /^ytmusic:track:[A-Za-z0-9_-]{11}$/ },
+};
+// Extensões antigas não mandam o serviço: são todas do Spotify.
+const cleanService = (s) => (Object.hasOwn(SERVICES, s) ? s : 'spotify');
+
+function cleanItem(raw, addedBy, addedByUid, service = 'spotify') {
   if (!raw || typeof raw.uri !== 'string') return null;
-  if (!/^spotify:(track|episode):[A-Za-z0-9]{10,40}$/.test(raw.uri)) return null;
+  if (!SERVICES[service].uri.test(raw.uri)) return null;
   const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
   const dur = Number(raw.durationMs);
   return {
@@ -41,8 +49,9 @@ function cleanItem(raw, addedBy, addedByUid) {
 }
 
 class Room {
-  constructor(code, hostUid, hooks = {}) {
+  constructor(code, hostUid, hooks = {}, service = 'spotify') {
     this.code = code;
+    this.service = cleanService(service);
     this.hostUid = hostUid;
     this.hooks = hooks; // { onChange(room), onPlay(room, item) }
     this.settings = { guestsControl: true, autoplay: true, perms: { ...PERMS } };
@@ -60,6 +69,13 @@ class Room {
     // Fila vazia com recomendações ligadas: as próximas que o Spotify do PC que escolhe a recomendação
     // vai tocar (só para mostrar; quem decide continua sendo o Spotify dele). Não vai para o banco.
     this.upNext = { forUri: null, items: [] };
+  }
+
+  clean(raw, addedBy, addedByUid) {
+    return cleanItem(raw, addedBy, addedByUid, this.service);
+  }
+  get recLabel() {
+    return `Recomendação do ${SERVICES[this.service].name}`;
   }
 
   // ---------- chat ----------
@@ -84,6 +100,7 @@ class Room {
   snapshot() {
     return {
       code: this.code,
+      service: this.service,
       hostUid: this.hostUid,
       settings: this.settings,
       cohosts: this.cohosts,
@@ -97,6 +114,7 @@ class Room {
         online: !!m.ws,
         device: m.device || null,
         synced: !!m.synced,
+        ad: !!m.ad, // ouvindo um anúncio (YouTube Music sem Premium)
         ver: m.ver || null,
         verified: !!m.verified, // tem conta: nome fixo e único
         av: m.av || null, // versão da foto de perfil (GET /avatar/<uid>?v=)
@@ -111,6 +129,7 @@ class Room {
 
   persistable() {
     return {
+      service: this.service,
       settings: this.settings,
       cohosts: this.cohosts,
       saved: this.saved,
@@ -123,6 +142,7 @@ class Room {
 
   restore(state) {
     if (!state) return;
+    this.service = cleanService(state.service);
     const st = state.settings || {};
     // Salas antigas só tinham guestsControl: vira a permissão "control" (e "reorder").
     const legacy = typeof st.guestsControl === 'boolean' ? { control: st.guestsControl, reorder: st.guestsControl } : {};
@@ -268,7 +288,7 @@ class Room {
     const pos = p.playing ? this.positionAt() : p.positionMs;
     if (pos < p.item.durationMs - 3000) return false; // só vale no fim da faixa
     if (!p.playing && now() - p.at > 20000) return false; // parou faz tempo: alguém teria escolhido
-    const item = cleanItem(raw, 'Recomendação do Spotify', '');
+    const item = this.clean(raw, this.recLabel, '');
     if (!item || item.uri === p.item.uri) return false;
     item.auto = true;
     const hp = Number(hint && hint.pos);
@@ -291,7 +311,7 @@ class Room {
     const seen = new Set([cur]);
     const items = [];
     for (const r of raw.slice(0, 10)) {
-      const it = cleanItem(r, 'Recomendação do Spotify', '');
+      const it = this.clean(r, this.recLabel, '');
       if (!it || seen.has(it.uri)) continue;
       seen.add(it.uri);
       it.auto = true;
@@ -321,7 +341,7 @@ class Room {
   // hint = { pos, at }: onde o PC dela já está tocando. A sala começa nesse ponto: o som dela não corta
   // e os outros entram junto, no mesmo ponto.
   pick(raw, by, hint) {
-    const item = cleanItem(raw, (by && by.name) || '', (by && by.uid) || '');
+    const item = this.clean(raw, (by && by.name) || '', (by && by.uid) || '');
     if (!item) return false;
     if (this.playback.item && this.playback.item.uri === item.uri) return false;
     this.queue = this.queue.filter((q) => q.uri !== item.uri);
@@ -353,7 +373,7 @@ class Room {
   // ---------- fila ----------
   add(raw, addedBy, { playNext = false, uid = '' } = {}) {
     if (this.queue.length >= MAX_QUEUE) return null;
-    const item = cleanItem(raw, addedBy, uid);
+    const item = this.clean(raw, addedBy, uid);
     if (!item) return null;
     if (this.queue.some((q) => q.uri === item.uri)) return null; // já está na fila
     if (playNext) {
@@ -393,7 +413,10 @@ class Room {
     const p = this.playback;
     const d = Math.round(Number(ms));
     if (!p.item || p.item.uri !== uri || !Number.isFinite(d) || d < 1000 || d > 6 * 60 * 60 * 1000) return;
-    if (p.item.durationMs) return;
+    // YouTube Music: a fila traz a duração arredondada em segundos; o player manda a exata, uma vez só.
+    const refine = this.service === 'ytmusic' && p.item.durationMs && !p.item.durExact && Math.abs(p.item.durationMs - d) <= 2000;
+    if (p.item.durationMs && !refine) return;
+    if (refine) p.item.durExact = true;
     p.item.durationMs = d;
     this.changed();
   }
@@ -401,7 +424,7 @@ class Room {
   setMeta(uri, meta) {
     const p = this.playback;
     if (!p.item || p.item.uri !== uri || !meta) return;
-    const c = cleanItem({ uri, ...meta }, p.item.addedBy, p.item.addedByUid);
+    const c = this.clean({ uri, ...meta }, p.item.addedBy, p.item.addedByUid);
     if (!c) return;
     let dirty = false;
     for (const k of ['name', 'artists', 'image']) {
@@ -418,4 +441,4 @@ class Room {
   }
 }
 
-module.exports = { Room, cleanItem, LEAD_MS, PERMS };
+module.exports = { Room, cleanItem, cleanService, SERVICES, LEAD_MS, PERMS };

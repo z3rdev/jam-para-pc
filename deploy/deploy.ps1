@@ -29,6 +29,9 @@ if ($env:JAM_SERVER) {
   $js = [regex]::Replace($js, "const DEFAULT_SERVER = '[^']*';", "const DEFAULT_SERVER = '$ws';")
   [IO.File]::WriteAllText($jsPath, $js, [Text.UTF8Encoding]::new($false))
 } else { Write-Host "(sem JAM_SERVER: o jam.js publicado vai sem servidor padrão)" -ForegroundColor Yellow }
+# Extensão do YouTube Music (/youtube-music), com o mesmo servidor.
+& (Join-Path $PSScriptRoot "build-ytm.ps1")
+Copy-Item (Join-Path (Split-Path $PSScriptRoot -Parent) "dist\jam-youtube-music.zip") (Join-Path $pub "jam-youtube-music.zip") -Force
 # Instalador (se já foi compilado com `npm run build` em installer/).
 $exe = Join-Path (Split-Path $PSScriptRoot -Parent) "installer\src-tauri\target\release\jam-instalador.exe"
 if (Test-Path $exe) {

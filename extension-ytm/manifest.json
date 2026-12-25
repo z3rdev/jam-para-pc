@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Jam para YouTube Music",
+  "short_name": "Jam",
+  "description": "Ouça junto no YouTube Music, todo mundo no mesmo segundo da música, com fila compartilhada e chat.",
+  "version": "0.0.0",
+  "minimum_chrome_version": "111",
+  "icons": { "192": "icon-192.png", "512": "icon-512.png" },
+  "action": { "default_title": "Abrir a Jam no YouTube Music" },
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["https://music.youtube.com/*"],
+  "content_scripts": [
+    { "matches": ["https://music.youtube.com/*"], "js": ["bridge.js"], "run_at": "document_start" },
+    { "matches": ["https://music.youtube.com/*"], "js": ["adapter.js"], "run_at": "document_start", "world": "MAIN" },
+    { "matches": ["https://music.youtube.com/*"], "js": ["jam.js"], "run_at": "document_idle", "world": "MAIN" }
+  ],
+  "web_accessible_resources": [{ "resources": ["timer.html"], "matches": ["https://music.youtube.com/*"] }]
+}

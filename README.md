@@ -87,6 +87,17 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 > [!WARNING]
 > O Spicetify modifica o cliente do Spotify. É muito usado, mas não é oficial e pode quebrar quando o Spotify atualiza. O instalador repara sozinho em até 15 min (ou na hora, pelo botão **Reparar**). Sem o instalador, rode `spicetify backup apply`.
 
+## 🎬 YouTube Music
+
+A Jam também funciona no **YouTube Music do navegador** (Chrome ou Edge no PC), com painel, fila, chat, convite e Jams salvas. As salas são **separadas** das do Spotify: cada Jam toca em um serviço só.
+
+1. Abra `seu-servidor/youtube-music` e baixe a extensão, ou monte com `.\deploy\build-ytm.ps1 -Server https://jam.seudominio.com` (sai em `dist\jam-youtube-music`).
+2. Em `chrome://extensions`, ligue o **Modo do desenvolvedor**, clique em **Carregar sem compactação** e escolha a pasta descompactada.
+3. Abra [music.youtube.com](https://music.youtube.com) e clique em **Jam** no topo.
+
+> [!NOTE]
+> **Sem Premium há anúncios.** O anúncio toca só para quem o recebeu e a Jam segue para os outros. Quando acaba, a pessoa volta sozinha para o ponto certo. A Jam não pula nem bloqueia anúncios.
+
 ## 🧠 Como funciona
 
 ```mermaid
@@ -190,8 +201,9 @@ server/       Node + ws: salas, contas, Match, convite, site e downloads
 extension/
   jam.js        extensão Spicetify (painel, relógio, sincronia, Lab)
   jam-pc/       custom app: página /jam-pc dentro do Spotify
+extension-ytm/  extensão do YouTube Music (usa o mesmo jam.js)
 installer/    instalador Tauri (Rust + ui/index.html)
-deploy/       deploy.ps1 (Docker na VPS) · sign.ps1 (assinatura)
+deploy/       deploy.ps1 (Docker na VPS) · build-ytm.ps1 (YouTube Music) · sign.ps1 (assinatura)
 ```
 
 Detalhes de protocolo, modelo de sincronia e armadilhas conhecidas estão em [MEMORIA.md](MEMORIA.md).
@@ -205,4 +217,4 @@ Detalhes de protocolo, modelo de sincronia e armadilhas conhecidas estão em [ME
 
 ## 📄 Licença
 
-[MIT](LICENSE). Projeto independente, **sem ligação com o Spotify**.
+[MIT](LICENSE). Projeto independente, **sem ligação com o Spotify nem com o YouTube**.
