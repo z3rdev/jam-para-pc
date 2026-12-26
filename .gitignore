@@ -18,6 +18,7 @@ deploy/deploy.local.ps1
 
 # gerado pelo deploy (extensão, instalador e versions.json copiados para o servidor)
 server/public/
+dist/
 
 # editores e SO
 .vscode/

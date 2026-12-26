@@ -1,12 +1,12 @@
 // @ts-nocheck
 // NAME: Jam para PC
 // AUTHOR: Jota
-// DESCRIPTION: Jam (ouvir junto) no Spotify Desktop, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.24.0
+// DESCRIPTION: Jam (ouvir junto) no Spotify Desktop e no YouTube Music, com sincronia precisa por relógio do servidor e fila compartilhada.
+// VERSION: 1.25.1
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.24.0';
+  const JAM_VERSION = '1.25.1';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||
@@ -20,6 +20,18 @@
     setTimeout(JamForDesktop, 300);
     return;
   }
+
+  // Este arquivo roda em dois lugares: no Spotify (Spicetify) e no YouTube Music, onde o
+  // extension-ytm/adapter.js imita as partes do Spicetify usadas aqui e define window.JamHost com o que é
+  // diferente lá. Sem JamHost, vale o Spotify.
+  const HOST = window.JamHost || {};
+  const SERVICE = HOST.service || 'spotify';
+  const APP = HOST.app || 'Spotify';
+  const ITEM_RE = HOST.itemRe || /^spotify:(track|episode):/;
+  const html = HOST.html || ((x) => x); // o YouTube Music só aceita innerHTML com Trusted Types
+  const busy = () => !!(HOST.busy && HOST.busy()); // anúncio tocando: a posição não é a da música
+  const stalled = () => !!(HOST.stalled && HOST.stalled()); // carregando/sem buffer
+  const HAS_MATCH = HOST.match !== false;
 
   // O Spicetify troca o objeto Spicetify.Player depois que as extensões carregam: guardar a
   // referência deixava a extensão presa a um player vazio (sem música atual nem eventos).
@@ -250,12 +262,13 @@
       for (const [id, c] of cbs) native(id, c);
     };
     try {
+      if (HOST.makeWorker) w = HOST.makeWorker();
       const src =
         'const t=new Map();onmessage=(e)=>{const[k,id,ms]=e.data;' +
         'if(k==="s")t.set(id,setTimeout(()=>{t.delete(id);postMessage(id)},ms));' +
         'else if(k==="i")t.set(id,setInterval(()=>postMessage(id),ms));' +
         'else{clearTimeout(t.get(id));clearInterval(t.get(id));t.delete(id)}}';
-      w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+      if (!w) w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
       w.onmessage = (e) => {
         const c = cbs.get(e.data);
         if (!c) return;
@@ -298,7 +311,7 @@
   // Nesse intervalo o PC só se corrige sozinho e não manda pulo/pausa/troca de música para a sala.
   const quietSync = () => Date.now() < (S.quietUntil || 0);
   document.addEventListener('visibilitychange', () => {
-    jlog('janela do Spotify', { oculta: document.hidden });
+    jlog('janela do ' + APP, { oculta: document.hidden });
     if (!document.hidden) {
       S.quietUntil = Math.max(S.quietUntil || 0, Date.now() + 2000);
       S.lastTick = {};
@@ -430,6 +443,7 @@
   function send(msg) {
     if (msg.t === 'join' || msg.t === 'create') msg.ver = JAM_VERSION; // os outros veem quem está desatualizado
     if (msg.t === 'join' || msg.t === 'create' || msg.t === 'lobby') {
+      msg.service = SERVICE; // cada sala é de um serviço só
       msg.key = cfg.key; // o servidor tira o uid daqui
       if (cfg.legacyUid) msg.legacyUid = cfg.legacyUid;
       delete msg.uid;
@@ -482,7 +496,7 @@
         S.serverExt = msg.ext || null;
         if (msg.ext && newerVersion(msg.ext, JAM_VERSION) && S.latest !== msg.ext) {
           S.latest = msg.ext;
-          notify(`Jam: versão nova disponível (v${msg.ext}). Abra o instalador e clique em Atualizar.`);
+          notify(`Jam: versão nova disponível (v${msg.ext}). ${HOST.updateHint || 'Abra o instalador e clique em Atualizar.'}`);
           render();
         }
         return;
@@ -556,6 +570,7 @@
           const key = `${pb.item && pb.item.id}|${pb.playing}|${pb.positionMs}|${pb.at}`;
           if (key !== S.playbackKey) (S.playbackKey = key), (S.playbackAt = Date.now()); // a sala mudou de posição
         }
+        if (HOST.prefetch && S.room.queue[0]) HOST.prefetch(S.room.queue[0].uri);
         applySync(true);
         scheduleLocalEnd();
         render();
@@ -687,6 +702,7 @@
   }
   function localPause() {
     if (!playerReady()) return;
+    setRate(1);
     jlog('pausar (local)', { pos: Math.round(progress()) });
     intend('pause');
     P.pause();
@@ -694,6 +710,7 @@
   function localSeek(ms) {
     jlog('seek (correção)', { de: Math.round(progress()), para: Math.round(ms), drift: S.drift == null ? null : Math.round(S.drift), seekLat: Math.round(lat()) });
     S.seekCount++;
+    setRate(1);
     guard();
     S.lastSeekAt = Date.now();
     S.pendingSeekCheck = { target: ms, at: Date.now() };
@@ -712,6 +729,7 @@
   function localLoad(uri) {
     if (!playerReady()) return; // Spotify ainda abrindo: tenta no próximo ciclo
     jlog('carregar música', { uri });
+    setRate(1);
     intend('play');
     guard(4000);
     S.loadingUri = uri;
@@ -721,6 +739,31 @@
     } catch (e) {
       console.error('[Jam] playUri falhou', e);
     }
+  }
+
+  // ---------------- correção suave (só onde dá para mudar a velocidade: YouTube Music) ----------------
+  // Erro pequeno: toca 2,5% ou 5% mais rápido/devagar até acertar, sem o corte de um seek.
+  const NUDGE_MAX = 400; // ms: acima disso um seek resolve melhor
+  function setRate(r) {
+    if (!HOST.setRate || (S.rate || 1) === r) return;
+    S.rate = r;
+    HOST.setRate(r);
+  }
+  // Devolve true se cuidou do erro (o applySync não precisa de seek).
+  function nudge(drift) {
+    const a = Math.abs(drift);
+    if (a > NUDGE_MAX) {
+      setRate(1);
+      return false;
+    }
+    if (S.pendingSeekCheck || S.pendingStartCheck) {
+      setRate(1); // medindo o atraso do último seek: não mexe
+      return true;
+    }
+    const going = (S.rate || 1) !== 1 && drift > 0 === S.rate < 1;
+    if (a <= 8 || (!going && a <= (S.calib ? 12 : 25))) setRate(1);
+    else setRate(1 + (drift > 0 ? -1 : 1) * (a > 150 ? 0.05 : 0.025));
+    return true;
   }
 
   // ---------------- o coração: sincronia ----------------
@@ -740,7 +783,7 @@
     // O servidor só aceita a recomendação de quem pode controlar a reprodução.
     const r = S.room || {};
     const ctl = (u) => u === r.hostUid || (r.cohosts || []).includes(u) || !!perms().control;
-    const ok = (m) => m.online && (!m.device || m.synced) && ctl(m.uid);
+    const ok = (m) => m.online && !m.ad && (!m.device || m.synced) && ctl(m.uid);
     const l = ms.find((m) => m.uid === S.room.hostUid && ok(m)) || ms.find(ok);
     return !!l && l.uid === cfg.uid;
   }
@@ -754,7 +797,7 @@
   }
   function sendAutoplay() {
     const uri = currentUri();
-    if (!uri || !/^spotify:(track|episode):/.test(uri) || S.autoplaySent === uri) return false;
+    if (!uri || !ITEM_RE.test(uri) || S.autoplaySent === uri) return false;
     const it = itemFromPlayer();
     if (!it) return false;
     S.autoplaySent = uri;
@@ -844,6 +887,11 @@
 
   function applySync(fromState) {
     if (!inJam() || S.remote) return;
+    if (busy()) {
+      S.drift = null; // anúncio: espera acabar e só então volta para o ponto da sala
+      setRate(1);
+      return;
+    }
     const p = S.room.playback;
 
     if (!p.item) {
@@ -899,10 +947,20 @@
     }
     S.loadingUri = null;
 
+    // YouTube Music: a fila traz a duração arredondada em segundos. Quem controla manda a exata, uma vez.
+    if (HOST.refineDuration && dur && !p.item.durExact && S.refined !== p.item.id && canControl() && !stalled()) {
+      const real = Math.round(P.getDuration() || 0);
+      if (real > 0) {
+        S.refined = p.item.id;
+        if (Math.abs(real - dur) > 30 && Math.abs(real - dur) <= 2000) send({ t: 'duration', uri: p.item.uri, ms: real });
+      }
+    }
+
     // Pausado na sala: todo mundo parado exatamente no mesmo ponto (ajustar parado não se ouve),
     // assim o próximo play começa junto, sem pulo.
     if (!p.playing) {
       S.wasPlaying = false;
+      setRate(1);
       if (P.isPlaying()) localPause();
       // Parada no fim (fila acabou): fica 1 s antes do fim, senão o Spotify pula para outra música.
       const stopAt = dur ? Math.min(p.positionMs, dur - 1000) : p.positionMs;
@@ -982,6 +1040,13 @@
     // fim de novo, em loop). A troca vem do servidor, e a próxima já é carregada por scheduleLocalEnd.
     if (nearRoomEnd(1500)) {
       S.drift = null;
+      setRate(1);
+      return;
+    }
+
+    // Sem buffer (internet lenta): não adianta corrigir nem confundir com um pulo da pessoa.
+    if (stalled()) {
+      S.drift = null;
       return;
     }
 
@@ -1006,6 +1071,7 @@
     // celular). Vira um seek da sala, em vez de a Jam puxar de volta. Pelo relógio da sala, não pelo
     // tick anterior: no celular o player às vezes some por um instante e o pulo se perderia.
     if (
+      !HOST.takeUserSeek && // lá o pulo vem do evento do próprio player (detectUserSeek)
       Math.abs(drift) > 2500 &&
       !quietSync() &&
       Date.now() >= S.guardUntil &&
@@ -1038,7 +1104,10 @@
       const err = -drift; // positivo = ficamos atrás
       if (S.device) S.remoteLatency = Math.max(0, Math.min(1500, S.remoteLatency + err * 0.5));
       else {
-        S.seekLatency = Math.max(0, Math.min(600, S.seekLatency + err * 0.5));
+        // Com correção por velocidade basta chegar perto: a demora do carregamento varia muito de um pulo para
+        // outro e, aprendida inteira, fazia o próximo entrar adiantado.
+        const e2 = HOST.setRate ? Math.max(-100, Math.min(100, err)) : err;
+        S.seekLatency = Math.max(0, Math.min(HOST.setRate ? 200 : 600, S.seekLatency + e2 * 0.5));
         LS.set(KEY('seekLatency'), String(Math.round(S.seekLatency)));
       }
       S.pendingSeekCheck = null;
@@ -1056,6 +1125,12 @@
         return;
       }
       S.resumeCheck = null;
+    }
+
+    if (HOST.setRate) {
+      if (S.calib && Date.now() > S.calib.until) S.calib = null;
+      if (nudge(drift)) return;
+      S.calib = null; // erro grande: o seek abaixo resolve
     }
 
     // Logo depois do ajuste manual: corrige até erros pequenos (±15 ms), até 3 vezes em ~9 s, para o
@@ -1120,6 +1195,22 @@
       S.quietUntil = now + 3000;
       S.lastTick = {};
       jlog('ciclo atrasado', { intervaloMs: gap, oculta: document.hidden, worker: BgTimer.worker() });
+    }
+    if (!inJam()) setRate(1);
+    else if (HOST.busy) {
+      // Conta para a sala que está num anúncio: quem escolhe a próxima recomendação passa a ser outra pessoa.
+      const me = (S.room.members || []).find((m) => m.uid === cfg.uid);
+      if (me && !!me.ad !== busy() && now - (S.adSentAt || 0) > 1000) {
+        S.adSentAt = now;
+        send({ t: 'ad', on: busy() });
+      }
+    }
+    if (busy() !== !!S.wasBusy) {
+      S.wasBusy = !S.wasBusy;
+      jlog('anúncio', { tocando: S.wasBusy });
+      S.lastTick = {};
+      if (!S.wasBusy) S.quietUntil = now + 3000; // acabou: só volta para o ponto da sala, sem mandar nada
+      render();
     }
     checkDevice();
     watchTimestamps();
@@ -1269,7 +1360,7 @@
   }
   // onlyIfChanged: conferência de 30 s; só manda se a biblioteca mudou (curtiu/descurtiu, seguiu artista).
   async function sendMatchProfile(onlyIfChanged) {
-    if (!inJam()) return;
+    if (!inJam() || !HAS_MATCH) return;
     if (!cfg.matchOn) return onlyIfChanged === true ? undefined : send({ t: 'match:profile', off: true });
     try {
       S.matchProfile = await buildMatchProfile();
@@ -1326,7 +1417,7 @@
         sug.length
           ? sug
               .map(
-                (x, i) => `<div class="row" data-mi="${i}"><img src="${esc(x.image)}" onerror="this.style.visibility='hidden'"><div class="t"><div class="n">${esc(x.name)}</div><div class="muted">${esc(x.artists)} · ${
+                (x, i) => `<div class="row" data-mi="${i}"><img src="${esc(x.image)}"><div class="t"><div class="n">${esc(x.name)}</div><div class="muted">${esc(x.artists)} · ${
                   x.reason === 'curtida por' ? `curtida por ${esc(x.likedBy.join(', '))}` : 'de um artista que vocês curtem'
                 }</div></div>${can('add') ? `<div class="acts">${ib('matchadd', IC.plus, 'Adicionar à fila da Jam')}</div>` : ''}</div>`
               )
@@ -1469,7 +1560,7 @@
   }
 
   function renderLab() {
-    if (labEl.isConnected) labEl.innerHTML = labPageHtml();
+    if (labEl.isConnected) labEl.innerHTML = html(labPageHtml());
   }
   // Sem mensagem nova por mais de 3 s: atualiza o "sem dados há X s".
   setInterval(() => {
@@ -1663,7 +1754,7 @@
         ${chart('Atraso do loop do servidor', srv.map((x) => x.loopLag), '#ffa42b', { zero: true })}
         ${chart('Memória do servidor', srv.map((x) => x.mem), '#b49bc8', { unit: ' MB' })}
       </div>
-      <p class="muted small" style="margin-top:6px">Histórico do servidor desde que você abriu o Spotify (até 3 minutos).</p>`;
+      <p class="muted small" style="margin-top:6px">Histórico do servidor desde que você abriu o ${APP} (até 3 minutos).</p>`;
 
     const help = labHelp
       ? `<div class="lab-card lab-help"><dl>
@@ -1673,7 +1764,7 @@
           <dt>Jitter</dt><dd>O quanto o RTT varia (desvio padrão). Jitter alto deixa o relógio menos preciso.</dd>
           <dt>Precisão do relógio</dt><dd>Incerteza do relógio sincronizado com o servidor (metade do RTT).</dd>
           <dt>Relógio vs servidor</dt><dd>Diferença entre o relógio do PC e o do servidor. Pode ser grande; o que importa é ser estável.</dd>
-          <dt>Atraso do seek</dt><dd>Quanto o Spotify demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
+          <dt>Atraso do seek</dt><dd>Quanto o ${APP} demora para pular de posição, aprendido pela extensão e descontado nas correções.</dd>
           <dt>Ajuste manual</dt><dd>O que a pessoa pôs em Ajustes → "Ouvindo eco com outro PC?". Compensa a demora do som até a caixa/fone, que a Jam não mede. Os erros de sincronia já contam com ele.</dd>
           <dt>Saída de som</dt><dd>Experimento: quanto o Chromium do Spotify estima que o som demora até a saída. Nos testes deu ~50 ms em qualquer saída, até no fone Bluetooth (que atrasa 150–250 ms): <b>não</b> enxerga a demora do fone, por isso não entra na sincronia. O eco se resolve no "Ajuste manual".</dd>
           <dt>Seeks de correção</dt><dd>Quantas vezes a extensão pulou a música para acertar a sincronia desde que abriu.</dd>
@@ -1691,6 +1782,14 @@
 
   // ---------------- ações locais viram comandos da sala ----------------
   function detectUserSeek() {
+    if (HOST.takeUserSeek) {
+      if (!HOST.takeUserSeek() || busy() || quietSync() || !canControl() || nearRoomEnd(3000)) return;
+      const pb = S.room.playback;
+      if (!pb.playing || !pb.item || currentUri() !== pb.item.uri) return;
+      send({ t: 'cmd', op: 'seek', ms: Math.round(progress()) });
+      S.awaitSeekUntil = Date.now() + 2000;
+      return true;
+    }
     const t = Date.now();
     const p = progress();
     const uri = currentUri();
@@ -1712,7 +1811,7 @@
   }
 
   P.addEventListener('onplaypause', () => {
-    if (!inJam() || S.remote) return;
+    if (!inJam() || S.remote || busy()) return;
     const roomPlaying = S.room.playback.playing;
     const localPlaying = P.isPlaying();
     if (!localPlaying) S.wasPlaying = false;
@@ -1760,7 +1859,7 @@
     const dur = (p.item && p.item.durationMs) || 0;
     if (p.playing && dur && expectedPosition() >= dur - 3000) return;
     // Usuário escolheu outra música: vira "tocar agora" na Jam.
-    if (canControl() && uri && /^spotify:(track|episode):/.test(uri)) {
+    if (canControl() && uri && ITEM_RE.test(uri)) {
       const it = itemFromPlayer();
       // Uma troca só, começando onde este PC já está tocando: o som daqui não corta.
       S.localPick = { uri, until: Date.now() + 4000 };
@@ -1825,8 +1924,9 @@
   }
 
   async function urisToItems(uris) {
+    if (HOST.urisToItems) return HOST.urisToItems(uris);
     const out = [];
-    const singles = uris.filter((u) => /^spotify:(track|episode):/.test(u));
+    const singles = uris.filter((u) => ITEM_RE.test(u));
     if (singles.length) out.push(...(await Promise.all(singles.slice(0, 100).map(fetchTrackMeta))));
     for (const uri of uris) {
       const type = Spicetify.URI.fromString(uri).type;
@@ -1836,7 +1936,7 @@
         try {
           const res = await Spicetify.Platform.PlaylistAPI.getContents(uri, { limit: 100 });
           for (const it of res.items || []) {
-            if (!it.uri || !/^spotify:(track|episode):/.test(it.uri)) continue;
+            if (!it.uri || !ITEM_RE.test(it.uri)) continue;
             const imgs = (it.album && it.album.images) || [];
             out.push({
               uri: it.uri,
@@ -1937,7 +2037,7 @@
   function spotifyNextTracks() {
     const pa = Spicetify.Platform && Spicetify.Platform.PlayerAPI;
     const q = pa && pa._queue && pa._queue._queue;
-    return ((q && q.nextTracks) || []).filter((t) => t && t.contextTrack && /^spotify:(track|episode):/.test(t.contextTrack.uri || ''));
+    return ((q && q.nextTracks) || []).filter((t) => t && t.contextTrack && ITEM_RE.test(t.contextTrack.uri || ''));
   }
   function itemFromNext(t) {
     const md = t.contextTrack.metadata || {};
@@ -1977,7 +2077,7 @@
     const was = S.upNextSig;
     S.upNextSig = sig;
     if (!items.length && (!was || !was.startsWith(cur + '|'))) return; // nada novo para limpar
-    jlog('a seguir do Spotify', { n: items.length, providers: [...new Set(spotifyNextTracks().map((t) => t.provider))] });
+    jlog('a seguir do ' + APP, { n: items.length, providers: [...new Set(spotifyNextTracks().map((t) => t.provider))] });
     send({ t: 'upnext', forUri: cur, items });
   }
   setInterval(() => {
@@ -1989,6 +2089,17 @@
   if (!hookSpotifyQueue()) {
     const t = setInterval(() => hookSpotifyQueue() && clearInterval(t), 1000);
   }
+
+  // Botões Próxima/Anterior do YouTube Music (e teclas de mídia): dentro da Jam valem para a sala.
+  if (HOST.onSkip) {
+    HOST.onSkip((op) => {
+      if (!inJam() || S.remote) return false;
+      if (canControl()) send({ t: 'cmd', op });
+      else notify('Jam: só o anfitrião troca a música');
+      return true;
+    });
+  }
+  HOST.inJam = inJam;
 
   // ---------------- interface ----------------
   const ICON =
@@ -2027,7 +2138,7 @@
   #jam-panel .field{display:flex;gap:8px;align-items:center}
   #jam-panel button{font:inherit;cursor:pointer}
   #jam-panel button.b{display:inline-flex;align-items:center;justify-content:center;gap:6px;background:var(--jam-green);color:#000;border:0;border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;white-space:nowrap}
-  #jam-panel button.b:hover{transform:scale(1.04);background:#3be477}
+  #jam-panel button.b:hover{transform:scale(1.04);background:var(--jam-green-hover,#3be477)}
   #jam-panel button.g{background:transparent;color:#fff;box-shadow:inset 0 0 0 1px #7c7c7c}
   #jam-panel button.g:hover{background:transparent;box-shadow:inset 0 0 0 1px #fff}
   #jam-panel button.s{padding:6px 12px;font-size:13px}
@@ -2060,7 +2171,7 @@
   #jam-panel .row .hplay{position:absolute;left:50%;top:50%;width:32px;height:32px;margin:-16px 0 0 -16px;border:0;border-radius:50%;background:var(--jam-green);color:#000;
     display:flex;align-items:center;justify-content:center;opacity:0;transform:translateY(4px);transition:opacity .15s,transform .15s;box-shadow:0 4px 12px rgba(0,0,0,.5);cursor:pointer}
   #jam-panel .row:hover .hplay{opacity:1;transform:none}
-  #jam-panel .row .hplay:hover{transform:scale(1.08);background:#3be477}
+  #jam-panel .row .hplay:hover{transform:scale(1.08);background:var(--jam-green-hover,#3be477)}
   #jam-panel .row .hplay svg.ic{width:14px;height:14px;margin-left:2px}
   #jam-panel .row .t{flex:1;min-width:0}
   #jam-panel .row .t div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2104,7 +2215,7 @@
   #jam-lab .lab-back{background:transparent;color:#fff;border:1px solid #727272;border-radius:999px;padding:8px 16px;font-weight:700;font-size:14px;cursor:pointer}
   #jam-lab .lab-acts{display:flex;gap:8px;flex-wrap:wrap}
   #jam-lab .lab-dl{background:#1ed760;color:#000;border:0;border-radius:999px;padding:9px 18px;font-weight:700;font-size:14px;cursor:pointer}
-  #jam-lab .lab-dl:hover{background:#3be477;transform:scale(1.03)}
+  #jam-lab .lab-dl:hover{background:var(--jam-green-hover,#3be477);transform:scale(1.03)}
   #jam-lab .lab-back:hover{border-color:#fff;transform:scale(1.03)}
   #jam-lab .lab-live{display:inline-block;width:8px;height:8px;border-radius:50%;background:#777;margin-right:6px;vertical-align:middle}
   #jam-lab .lab-live.on{background:#1ed760;box-shadow:0 0 0 3px #1ed76033}
@@ -2207,6 +2318,7 @@
   #jam-panel .update.away{background:rgba(245,197,24,.1);border-color:rgba(245,197,24,.4)}
   #jam-panel .update{display:flex;align-items:center;gap:10px;justify-content:space-between;background:rgba(30,215,96,.12);border:1px solid rgba(30,215,96,.35);border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px}
   `;
+  if (HOST.css) style.textContent += HOST.css;
   document.head.appendChild(style);
 
   // Ícones (SVG simples, herdam a cor do texto).
@@ -2239,6 +2351,10 @@
   const panel = document.createElement('div');
   panel.id = 'jam-panel';
   document.body.appendChild(panel);
+  // Capa que não carrega some (o YouTube Music bloqueia onerror escrito no HTML).
+  panel.addEventListener('error', (e) => e.target.tagName === 'IMG' && !e.target.classList.contains('avatar') && (e.target.style.visibility = 'hidden'), true);
+  // Atalhos do site (espaço, setas, letras) não disparam enquanto a pessoa digita no painel.
+  if (HOST.isolateKeys) for (const ev of ['keydown', 'keyup', 'keypress']) panel.addEventListener(ev, (e) => e.stopPropagation());
   let tab = 'queue';
 
   // Com o custom app "jam-pc" instalado, a Jam tem página própria (/jam-pc; /jam é da Jam nativa do Spotify). Sem ele, cai no painel flutuante.
@@ -2313,7 +2429,7 @@
     if (sideActive && panel.parentElement !== parts.area) showSide(true);
   }
   let sidePending = false;
-  new MutationObserver(() => {
+  if (SERVICE === 'spotify') new MutationObserver(() => {
     if (sidePending) return;
     sidePending = true;
     requestAnimationFrame(() => {
@@ -2408,14 +2524,14 @@
   // Abaixo da fila vazia: o que o Spotify do anfitrião vai emendar quando a música acabar.
   function upNextHtml(r) {
     const list = (r.upNext || []).filter((q) => q && q.uri);
-    return `<h3>A seguir <span class="muted" style="font-weight:400">· recomendações do Spotify</span></h3>${
+    return `<h3>A seguir <span class="muted" style="font-weight:400">· recomendações do ${APP}</span></h3>${
       list.length
         ? list.map((q) => row({ ...q, addedBy: '' }, '')).join('')
-        : '<p class="muted small">Quando a música acabar, a Jam segue com uma recomendação do Spotify do anfitrião. Elas aparecem aqui assim que o Spotify escolher.</p>'
+        : '<p class="muted small">Quando a música acabar, a Jam segue com uma recomendação do ' + APP + ' do anfitrião. Elas aparecem aqui assim que o ' + APP + ' escolher.</p>'
     }`;
   }
   function row(item, acts, play) {
-    const img = `<img src="${esc(item.image)}" onerror="this.style.visibility='hidden'">`;
+    const img = `<img src="${esc(item.image)}">`;
     return `<div class="row" data-id="${esc(item.id)}">
       ${play ? `<div class="cov">${img}${play}</div>` : img}
       <div class="t"><div class="n">${esc(item.name || item.uri)}</div><div class="muted">${esc(item.artists)}${
@@ -2439,7 +2555,7 @@
     const el = panel.querySelector('#jam-badge');
     if (!el) return;
     const st = syncText(S.drift);
-    el.innerHTML = `<span class="dot" style="background:${st.color}"></span>${st.txt}`;
+    el.innerHTML = html(`<span class="dot" style="background:${st.color}"></span>${st.txt}`);
     const prog = panel.querySelector('#jam-prog');
     if (prog && S.room && S.room.playback.item) {
       const p = S.room.playback;
@@ -2620,6 +2736,7 @@
   function renderInner() {
     const conn =
       (S.connected ? '' : `<p class="warn">Sem conexão com o servidor. Tentando de novo…</p>`) +
+      (inJam() && busy() ? '<div class="update away"><span>Anúncio tocando. Quando acabar, a Jam volta sozinha para o ponto certo.</span></div>' : '') +
       (S.remote && inJam()
         ? `<div class="update away"><span>Você está ouvindo em <b>${esc(S.remote)}</b>. A Jam não mexe nesse aparelho; toque pelo PC para voltar a sincronizar.</span></div>`
         : S.device && inJam()
@@ -2636,7 +2753,7 @@
       <p class="muted small" style="margin-top:14px;text-align:center">Jam para PC v${JAM_VERSION}</p>`;
 
     if (!inJam()) {
-      panel.innerHTML = `
+      panel.innerHTML = html(`
         <div class="body">
           ${conn}
           <div class="card">
@@ -2658,7 +2775,7 @@
           ${lobbyHtml()}
           ${accountHtml()}
           ${serverBox}
-        </div>`;
+        </div>`);
       return;
     }
 
@@ -2679,7 +2796,7 @@
       content = `
         <h3>Tocando agora</h3>
         <div class="now">
-          <img src="${esc(now ? now.image : '')}" onerror="this.style.visibility='hidden'">
+          <img src="${esc(now ? now.image : '')}">
           <div style="flex:1;min-width:0">
             <div class="name ${now && p.playing ? 'playing' : ''}">${esc(now ? now.name : 'Nada tocando')}</div>
             <div class="muted">${esc(now ? now.artists : 'Adicione músicas para começar')}</div>
@@ -2703,7 +2820,7 @@
                 .join('')
             : `<p class="muted">A fila está vazia.</p><p class="muted small" style="margin-top:6px">${
                 can('add')
-                  ? 'Use "Adicionar à fila" do Spotify (botão direito ou tecla Q), até pelo celular: a música vem para a Jam.'
+                  ? HOST.addHint || 'Use "Adicionar à fila" do Spotify (botão direito ou tecla Q), até pelo celular: a música vem para a Jam.'
                   : 'O anfitrião desligou adicionar músicas para convidados.'
               }</p>`
         }${!r.queue.length && autoplayOn() && now ? upNextHtml(r) : ''}`;
@@ -2751,13 +2868,15 @@
               !m.online
                 ? ''
                 : !m.ver
-                ? '<span class="tag old" title="Extensão antiga: pode ficar fora de sincronia. Peça para atualizar pelo instalador.">versão antiga</span>'
+                ? '<span class="tag old" title="Extensão antiga: pode ficar fora de sincronia. Peça para atualizar.">versão antiga</span>'
                 : S.serverExt && newerVersion(S.serverExt, m.ver)
-                ? `<span class="tag old" title="Tem versão nova (v${esc(S.serverExt)}). Peça para atualizar pelo instalador.">v${esc(m.ver)}</span>`
+                ? `<span class="tag old" title="Tem versão nova (v${esc(S.serverExt)}). Peça para atualizar.">v${esc(m.ver)}</span>`
                 : ''
             }</div><div class="muted">${
               !m.online
                 ? 'offline'
+                : m.ad
+                ? '<span class="dot" style="background:#f5c518"></span>ouvindo um anúncio'
                 : m.device && !m.synced
                 ? `<span class="dot" style="background:#777"></span>ouvindo em ${esc(m.device)} (fora da sincronia)`
                 : `<span class="dot" style="background:${st.color}"></span>${st.txt}${m.device ? ` · no ${esc(m.device)}` : ''}`
@@ -2785,7 +2904,7 @@
                ).join('')}
                <p class="muted small" style="margin-top:8px">Para dar controle total a alguém, use <b>Tornar co-anfitrião</b> na aba Pessoas.</p>
                <h3>Quando a fila acabar</h3>
-               <label class="perm"><span><b>Tocar recomendações</b><span class="muted small">Segue com as recomendações do Spotify do anfitrião, todo mundo junto. Desligado: a Jam para no fim.</span></span><input type="checkbox" class="sw" id="jam-autoplay" ${
+               <label class="perm"><span><b>Tocar recomendações</b><span class="muted small">Segue com as recomendações do ${APP} do anfitrião, todo mundo junto. Desligado: a Jam para no fim.</span></span><input type="checkbox" class="sw" id="jam-autoplay" ${
                  autoplayOn() ? 'checked' : ''
                }></label>`
             : `<h3>Seu papel</h3><p class="muted small">${
@@ -2801,14 +2920,14 @@
                <p class="muted small" style="margin-top:6px">Se deixar de salvar, ela vira uma Jam comum e some depois de 6 h vazia.</p>`
             : ''
         }
-        <h3>Jam Match</h3>
+        ${HAS_MATCH ? `<h3>Jam Match</h3>
         <label class="perm"><span><b>Participar do Jam Match</b><span class="muted small">Compara suas músicas curtidas e os artistas que você segue com os da Jam. Os outros veem só a porcentagem e o que vocês têm em comum, nunca a sua lista inteira.</span></span><input type="checkbox" class="sw" id="jam-match" ${
           cfg.matchOn ? 'checked' : ''
-        }></label>
-        <h3>Outro aparelho</h3>
+        }></label>` : ''}
+        ${SERVICE === 'spotify' ? `<h3>Outro aparelho</h3>
         <label class="perm"><span><b>Sincronizar quando tocar em outro aparelho</b><span class="muted small">Se o som estiver saindo no celular ou na TV (Spotify Connect), este PC continua mandando na música e mantém a Jam junta. Desligado: a Jam para de mexer até você tocar pelo PC de novo.</span></span><input type="checkbox" class="sw" id="jam-syncremote" ${
           cfg.syncRemote ? 'checked' : ''
-        }></label>
+        }></label>` : ''}
         ${
           Math.abs(S.clockOffset) > 1000
             ? `<p class="small" style="margin-top:12px;padding:10px 12px;border-radius:8px;background:#2a2a2a;color:#fff">O relógio do Windows está ${(Math.abs(S.clockOffset) / 1000).toFixed(1)} s ${
@@ -2834,7 +2953,7 @@
     }
 
     const online = r.members.filter((m) => m.online).length;
-    panel.innerHTML = `
+    panel.innerHTML = html(`
       <div class="body${tab === 'chat' ? ' chatmode' : ''}">${conn}
         <div class="card">
           ${r.saved ? `<div class="jam-title">${esc(r.saved.name)}<span class="tag">Salva</span></div>` : ''}
@@ -2861,12 +2980,12 @@
           <button class="${tab === 'chat' ? 'on' : ''}" data-tab="chat">Chat${S.unread && tab !== 'chat' ? `<span class="badge">${S.unread}</span>` : ''}</button>
           <button class="${tab === 'people' ? 'on' : ''}" data-tab="people">Pessoas</button>
           <button class="${tab === 'history' ? 'on' : ''}" data-tab="history">Histórico</button>
-          <button class="${tab === 'match' ? 'on' : ''}" data-tab="match">Match</button>
+          ${HAS_MATCH ? `<button class="${tab === 'match' ? 'on' : ''}" data-tab="match">Match</button>` : ''}
           ${S.account && S.account.dev ? `<button class="${tab === 'lab' ? 'on' : ''}" data-tab="lab">Lab</button>` : ''}
           <button class="${tab === 'settings' ? 'on' : ''}" data-tab="settings">Ajustes</button>
         </div>
         ${content}
-      </div>`;
+      </div>`);
     renderSyncBadge();
   }
 
@@ -3041,7 +3160,7 @@
         return notify(`Código ${S.room.code} copiado`);
       case 'update':
         // Baixa o instalador; ele atualiza a extensão e reaplica no Spotify.
-        window.open(httpBase() + '/download');
+        window.open(httpBase() + (HOST.updatePath || '/download'));
         return;
       case 'invite': {
         const link = inviteUrl(S.room.code);
@@ -3109,7 +3228,7 @@
       }
       case 'addcurrent': {
         const it = itemFromPlayer();
-        if (!it || !/^spotify:(track|episode):/.test(it.uri || '')) {
+        if (!it || !ITEM_RE.test(it.uri || '')) {
           return notify('Jam: não achei a música que está tocando no seu Spotify', true);
         }
         return send({ t: 'queue:add', item: it });
@@ -3154,6 +3273,7 @@
       if (expected < 0 || nearRoomEnd(3000)) return;
       S.smallDriftTicks = 0;
       S.calib = { until: Date.now() + 9000, left: 3 };
+      if (HOST.setRate && Math.abs(progress() - expected) <= NUDGE_MAX) return; // a velocidade acerta sem cortar o som
       localSeek(expected + lat());
     }, 700); // vários toques seguidos viram um pulo só
   }

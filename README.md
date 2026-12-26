@@ -8,7 +8,7 @@
 
 Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, direto no Spotify Desktop.
 
-[![Versão da extensão](https://img.shields.io/badge/extensão-1.22.0-1db954?style=flat-square)](extension/jam.js)
+[![Versão da extensão](https://img.shields.io/badge/extensão-1.25.1-1db954?style=flat-square)](extension/jam.js)
 [![Instalador](https://img.shields.io/badge/instalador-1.5.0-1db954?style=flat-square)](installer/)
 [![Node](https://img.shields.io/badge/node-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](server/)
 [![Spicetify](https://img.shields.io/badge/Spicetify-extensão-ff6b6b?style=flat-square)](https://spicetify.app)
@@ -86,6 +86,18 @@ A Jam oficial do Spotify nasceu no celular. No PC ela atrasa, fica fora de sincr
 
 > [!WARNING]
 > O Spicetify modifica o cliente do Spotify. É muito usado, mas não é oficial e pode quebrar quando o Spotify atualiza. O instalador repara sozinho em até 15 min (ou na hora, pelo botão **Reparar**). Sem o instalador, rode `spicetify backup apply`.
+
+## 🎬 YouTube Music
+
+A Jam também funciona no **YouTube Music do navegador** (Chrome ou Edge no PC), com painel, fila, chat, convite e Jams salvas. As salas são **separadas** das do Spotify: cada Jam toca em um serviço só.
+
+1. Abra `seu-servidor/youtube-music` e baixe a extensão, ou monte com `.\deploy\build-ytm.ps1 -Server https://jam.seudominio.com` (sai em `dist\jam-youtube-music`).
+2. Em `chrome://extensions`, ligue o **Modo do desenvolvedor**, clique em **Carregar sem compactação** e escolha a pasta descompactada.
+3. Abra [music.youtube.com](https://music.youtube.com) e clique em **Jam** no topo: a Jam abre como barra lateral.
+4. No menu (⋮) de uma música, álbum ou playlist, use **Adicionar à Jam**.
+
+> [!NOTE]
+> **Sem Premium há anúncios.** O anúncio toca só para quem o recebeu e a Jam segue para os outros. Quando acaba, a pessoa volta sozinha para o ponto certo. A Jam não pula nem bloqueia anúncios.
 
 ## 🧠 Como funciona
 
@@ -178,7 +190,7 @@ O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; 
 
 - **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de [extension/jam.js](extension/jam.js). Suba os dois a cada mudança e publique. Quem estiver com a versão velha vê o aviso **"Versão nova da Jam"**.
 - **Instalador:** `version` em [Cargo.toml](installer/src-tauri/Cargo.toml).
-- `GET /version` → `{"extension":"1.22.0","installer":"1.5.0"}`
+- `GET /version` → `{"extension":"1.25.1","installer":"1.5.0"}`
 
 ## 🗂️ Estrutura
 
@@ -190,8 +202,9 @@ server/       Node + ws: salas, contas, Match, convite, site e downloads
 extension/
   jam.js        extensão Spicetify (painel, relógio, sincronia, Lab)
   jam-pc/       custom app: página /jam-pc dentro do Spotify
+extension-ytm/  extensão do YouTube Music (usa o mesmo jam.js)
 installer/    instalador Tauri (Rust + ui/index.html)
-deploy/       deploy.ps1 (Docker na VPS) · sign.ps1 (assinatura)
+deploy/       deploy.ps1 (Docker na VPS) · build-ytm.ps1 (YouTube Music) · sign.ps1 (assinatura)
 ```
 
 Detalhes de protocolo, modelo de sincronia e armadilhas conhecidas estão em [MEMORIA.md](MEMORIA.md).
@@ -205,4 +218,4 @@ Detalhes de protocolo, modelo de sincronia e armadilhas conhecidas estão em [ME
 
 ## 📄 Licença
 
-[MIT](LICENSE). Projeto independente, **sem ligação com o Spotify**.
+[MIT](LICENSE). Projeto independente, **sem ligação com o Spotify nem com o YouTube**.

@@ -3,7 +3,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const db = require('./db');
-const { Room } = require('./room');
+const { Room, cleanService, SERVICES } = require('./room');
 const { uidFromKey, legacyUid } = require('./auth');
 const accounts = require('./accounts');
 const storage = require('./storage');
@@ -11,7 +11,7 @@ const match = require('./match');
 const enrich = require('./enrich');
 const fs = require('fs');
 const path = require('path');
-const { versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
+const { renderYtm, YTM_FILE, ytmAvailable, versions, renderInvite, renderHome, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable } = require('./invite');
 
 const PORT = Number(process.env.PORT) || 8787;
 const HOST = (process.env.HOST || '').trim() || undefined; // ex.: 127.0.0.1 atrás do Caddy
@@ -193,6 +193,19 @@ const server = http.createServer((req, res) => {
     });
     return fs.createReadStream(INSTALLER_FILE).pipe(res);
   }
+  if (url === '/youtube-music') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+    return res.end(renderYtm(base));
+  }
+  if (url === '/jam-youtube-music.zip' && ytmAvailable()) {
+    res.writeHead(200, {
+      'content-type': 'application/zip',
+      'content-disposition': 'attachment; filename="jam-youtube-music.zip"',
+      'content-length': fs.statSync(YTM_FILE).size,
+      'cache-control': 'no-cache',
+    });
+    return fs.createReadStream(YTM_FILE).pipe(res);
+  }
   if (url === '/jam.js' && extensionAvailable()) {
     res.writeHead(200, {
       'content-type': 'text/javascript; charset=utf-8',
@@ -266,13 +279,19 @@ function handle(ws, msg) {
     }
     if (ctx.room && !rejoinSame) leave(ws, true);
 
+    const service = cleanService(msg.service);
     let room;
     if (msg.t === 'create') {
-      room = new Room(makeCode(), uid, hooks);
+      room = new Room(makeCode(), uid, hooks, service);
       rooms.set(room.code, room);
     } else {
       room = getRoom(msg.code);
       if (!room) return send(ws, { t: 'error', error: 'Sala não encontrada', code: 'notfound' });
+      // Sala de outro serviço. O código é 'notfound' porque as extensões antigas só desistem de entrar com ele.
+      if (room.service !== service) {
+        const name = SERVICES[room.service].name;
+        return send(ws, { t: 'error', code: 'notfound', service: room.service, error: `Esta Jam é do ${name}. Abra o convite no ${name} para entrar.` });
+      }
       // Removido pelo anfitrião: fica 10 min sem poder voltar (o dono da Jam salva sempre pode).
       const banUntil = room.kicked && room.kicked.get(uid);
       if (banUntil && banUntil > Date.now() && !(room.saved && room.saved.ownerUid === uid)) {
@@ -330,12 +349,14 @@ function handle(ws, msg) {
     const uid = account ? account.uid : uidFromKey(msg.key); // sem chave: só as Jams pelos códigos, nenhuma como "minha"
     if (uid && !account) migrateLegacyOwner(legacyUid(msg.legacyUid), uid);
     const codes = Array.isArray(msg.codes) ? msg.codes.slice(0, 50).map((c) => String(c).toUpperCase()) : [];
+    const service = cleanService(msg.service); // cada extensão só vê as Jams do serviço dela
     const list = [];
     const missing = [];
-    for (const r of rooms.values()) if (uid && r.saved && r.saved.ownerUid === uid) list.push(lobbyInfo(r, true));
+    for (const r of rooms.values()) if (r.service === service && uid && r.saved && r.saved.ownerUid === uid) list.push(lobbyInfo(r, true));
     for (const c of codes) {
       if (list.some((x) => x.code === c)) continue;
       const r = rooms.get(c);
+      if (r && r.service !== service) continue;
       if (r && r.saved) list.push(lobbyInfo(r, false));
       else missing.push(c);
     }
@@ -366,6 +387,14 @@ function handle(ws, msg) {
       if (me) {
         me.device = typeof msg.device === 'string' ? msg.device.slice(0, 60) : null;
         me.synced = !!(me.device && msg.synced);
+        me.drift = null;
+        room.changed();
+      }
+      return;
+
+    case 'ad': // começou ou acabou um anúncio para esta pessoa (YouTube Music sem Premium)
+      if (me && !!me.ad !== !!msg.on) {
+        me.ad = !!msg.on;
         me.drift = null;
         room.changed();
       }
@@ -803,6 +832,7 @@ setInterval(() => {
         online: !!m.ws,
         device: m.device || null,
         synced: !!m.synced,
+        ad: !!m.ad,
         ver: m.ver || null,
         verified: !!m.verified,
         av: m.av || null,

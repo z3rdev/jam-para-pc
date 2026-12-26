@@ -792,6 +792,89 @@ const T = (id, durationMs, name) => ({ uri: `spotify:track:${id}`, name, artists
     console.log(`Jam Match com Deezer: ${before.pct}% -> ${after.pct}% (gênero e artistas parecidos) ok`);
   }
 
+  // ---------- YouTube Music: salas separadas das do Spotify ----------
+  {
+    limits.perIpHour = 1000;
+    const Y = (id, durationMs, name) => ({ uri: `ytmusic:track:${id}`, name, artists: 'Teste', durationMs });
+    const err = (c) => c.msgs.filter((m) => m.t === 'error').pop();
+    const yt = client('Yara');
+    const yt2 = client('Yuri');
+    const sp = client('Sol');
+    await Promise.all([yt.ready, yt2.ready, sp.ready]);
+    yt.send({ t: 'create', name: 'Yara', service: 'ytmusic' });
+    await sleep(80);
+    const code = yt.state.code;
+    assert.strictEqual(yt.state.service, 'ytmusic');
+    yt2.send({ t: 'join', code, name: 'Yuri', service: 'ytmusic' });
+    // extensão antiga do Spotify (sem service) não entra, e recebe o código que a faz desistir
+    sp.send({ t: 'join', code, name: 'Sol' });
+    await sleep(80);
+    assert.strictEqual(yt2.state.code, code);
+    assert.strictEqual(sp.state, null, 'Spotify não entra em sala do YouTube Music');
+    assert.strictEqual(err(sp).code, 'notfound');
+    assert(/YouTube Music/.test(err(sp).error));
+    // só músicas do serviço da sala; ids com - e _ valem
+    yt.send({ t: 'queue:add', items: [Y('dQw4w9WgXcQ', 214000, 'A'), Y('a-b_c-d_e-f', 180000, 'B'), T('1111111111111111111111', 1000, 'X'), Y('curto', 1000, 'Y')] });
+    await sleep(80);
+    assert.strictEqual(yt.state.playback.item.name, 'A');
+    assert.deepStrictEqual(yt.state.queue.map((q) => q.name), ['B']);
+    // duração exata do player: vale uma vez e só se for perto da que veio da fila
+    const uri = yt.state.playback.item.uri;
+    yt.send({ t: 'duration', uri, ms: 90000 });
+    yt.send({ t: 'duration', uri, ms: 213061 });
+    yt.send({ t: 'duration', uri, ms: 212000 });
+    await sleep(80);
+    assert.strictEqual(yt.state.playback.item.durationMs, 213061);
+    // anúncio: a sala sabe quem está num, e continua tocando
+    yt.send({ t: 'ad', on: true });
+    await sleep(80);
+    assert.strictEqual(yt2.state.members.find((m) => m.uid === yt.uid).ad, true);
+    assert.strictEqual(yt2.state.playback.playing, true, 'anúncio de uma pessoa não para a Jam');
+    yt.send({ t: 'ad', on: false });
+    await sleep(80);
+    assert.strictEqual(yt2.state.members.find((m) => m.uid === yt.uid).ad, false);
+    // e o contrário: sala do Spotify não aceita YouTube Music
+    sp.send({ t: 'create', name: 'Sol' });
+    await sleep(80);
+    sp.send({ t: 'queue:add', item: Y('dQw4w9WgXcQ', 214000, 'A') });
+    await sleep(80);
+    assert.strictEqual(sp.state.service, 'spotify');
+    assert.strictEqual(sp.state.playback.item, null);
+    yt2.send({ t: 'join', code: sp.state.code, name: 'Yuri', service: 'ytmusic' });
+    await sleep(80);
+    assert(/Spotify/.test(err(yt2).error));
+    // Jam salva: só aparece na extensão do serviço dela, sem ser dada como apagada na outra
+    yt.send({ t: 'room:save', name: 'Jam YT' });
+    await sleep(80);
+    yt.msgs.length = 0;
+    yt.send({ t: 'lobby', codes: [code], service: 'ytmusic' });
+    yt.send({ t: 'lobby', codes: [code] });
+    await sleep(80);
+    const [a, b] = yt.msgs.filter((m) => m.t === 'lobby');
+    assert.deepStrictEqual(a.rooms.map((r) => r.code), [code]);
+    assert.deepStrictEqual([b.rooms, b.missing], [[], []]);
+    // reiniciar o servidor mantém o serviço
+    const back = new Room(code, 'u');
+    back.restore(JSON.parse(JSON.stringify(rooms.get(code).persistable())));
+    assert.strictEqual(back.service, 'ytmusic');
+    assert(back.add(Y('dQw4w9WgXcZ', 1000, 'Z'), 'x'));
+    // convite
+    const page = (p) =>
+      new Promise((ok, no) => {
+        const get = require('http').get(`http://localhost:${process.env.PORT}${p}`, (res) => {
+          let body = '';
+          res.on('data', (d) => (body += d)).on('end', () => ok(body));
+        });
+        get.on('error', no);
+      });
+    const inv = await page('/j/' + code);
+    assert(inv.includes(`https://music.youtube.com/#jam=${code}`) && !inv.includes('spotify:search') && !inv.includes('Spicetify'));
+    assert((await page('/j/' + sp.state.code)).includes('spotify:search:jam-' + sp.state.code));
+    assert((await page('/youtube-music')).includes('chrome://extensions'));
+    for (const c of [yt, yt2, sp]) c.ws.close();
+    console.log('YouTube Music: salas, fila, duração, Jams salvas e convite separados do Spotify ok');
+  }
+
   console.log('\nOK: todos os testes passaram');
   host.ws.close();
   guest.ws.close();

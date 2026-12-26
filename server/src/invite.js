@@ -1,5 +1,6 @@
 // Página de convite: https://<servidor>/j/CODIGO
 // O botão "Abrir no Spotify" usa spotify:search:jam-CODIGO; a extensão percebe essa busca e entra na sala.
+// Sala do YouTube Music: o botão abre music.youtube.com/#jam=CODIGO e a extensão do navegador entra.
 const fs = require('fs');
 const path = require('path');
 
@@ -21,6 +22,17 @@ const INSTALLER_FILE = path.join(__dirname, '..', 'public', 'Jam-para-PC.exe');
 function installerAvailable() {
   try {
     return fs.statSync(INSTALLER_FILE).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Extensão do YouTube Music (deploy/build-ytm.ps1).
+const YTM_FILE = path.join(__dirname, '..', 'public', 'jam-youtube-music.zip');
+
+function ytmAvailable() {
+  try {
+    return fs.statSync(YTM_FILE).isFile();
   } catch {
     return false;
   }
@@ -118,6 +130,9 @@ const STYLE = `<style>
   code{background:#2a2a2a;color:#fff;border-radius:4px;padding:1px 5px;font-size:13px;overflow-wrap:anywhere}
   h1,.t,.m{overflow-wrap:anywhere}
   section a{color:#1db954}
+  .ytm .card{background:#f1f1f1}
+  .ytm section a{color:#fff}
+  .ytm .dl{background:#fff}
   .mob{display:none}
   body.is-mobile .mob{display:block}
   body.is-mobile .desk{display:none}
@@ -128,12 +143,53 @@ const STYLE = `<style>
   button.btn{width:100%;border:0;font:inherit;font-weight:700;cursor:pointer}
 </style>`;
 
+// Passos para instalar a extensão do YouTube Music (convite e página /youtube-music).
+function ytmSteps() {
+  return `${
+    ytmAvailable()
+      ? '<a class="dl" href="/jam-youtube-music.zip" download>Baixar a extensão para o navegador</a>'
+      : '<p>Peça a extensão <b>Jam para YouTube Music</b> para quem te convidou.</p>'
+  }
+    <ol>
+      <li>Extraia o arquivo .zip numa pasta que você não vai apagar.</li>
+      <li>No Chrome, Edge ou Brave, abra <code>chrome://extensions</code> e ligue o <b>Modo do desenvolvedor</b>.</li>
+      <li>Clique em <b>Carregar sem compactação</b> e escolha a pasta extraída.</li>
+    </ol>`;
+}
+
+function renderYtm(base = '') {
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+${headTags('Jam para YouTube Music', base, 'Ouça junto no YouTube Music, todo mundo no mesmo segundo da música.')}
+${STYLE}
+</head>
+<body class="ytm">
+<main>
+  <div class="card">
+    <p class="eyebrow">YouTube Music no computador</p>
+    <h1>Ouça junto no YouTube Music</h1>
+    <p class="m">Uma extensão para o navegador. As Jams do YouTube Music são separadas das do Spotify.</p>
+  </div>
+  <section>
+    <h2>Instalar</h2>
+    ${ytmSteps()}
+    <p>Já tinha instalado? Extraia por cima da pasta antiga e clique em <b>Recarregar</b> no cartão da extensão.</p>
+    <p>Depois, abra o <a href="https://music.youtube.com/#jam">YouTube Music</a> e clique em <b>Jam</b>, no topo da página.</p>
+  </section>
+</main>
+</body>
+</html>`;
+}
+
 function renderInvite(code, room, base = '') {
   const host = room && room.members.get(room.hostUid);
   const hostName = host ? host.name : '';
   const now = room && room.playback.item;
   const online = room ? [...room.members.values()].filter((m) => m.ws).length : 0;
-  const spotifyUri = `spotify:search:jam-${code}`;
+  const ytm = !!room && room.service === 'ytmusic';
+  const appName = ytm ? 'YouTube Music' : 'Spotify';
+  const openUrl = ytm ? `https://music.youtube.com/#jam=${code}` : `spotify:search:jam-${code}`;
   const jamName = room && room.saved ? room.saved.name : '';
   const off = room && !room.active;
   const title = !room
@@ -163,9 +219,11 @@ function renderInvite(code, room, base = '') {
           : ''
       }
       <p class="m">${online} pessoa${online === 1 ? '' : 's'} na Jam agora</p>
-      <a class="btn desk" href="${esc(spotifyUri)}">Abrir no Spotify e entrar</a>
+      <a class="btn desk" href="${esc(openUrl)}"${ytm ? ' target="_blank" rel="noopener"' : ''}>Abrir no ${appName} e entrar</a>
       <div class="mob">
-        <p class="note">A Jam para PC funciona só no <b>Spotify do computador</b>. O app do celular não aceita a extensão. Abra este link no PC.</p>
+        <p class="note">${
+          ytm ? 'Esta Jam funciona só no <b>YouTube Music do navegador, no computador</b>.' : 'A Jam para PC funciona só no <b>Spotify do computador</b>.'
+        } O app do celular não aceita a extensão. Abra este link no PC.</p>
         <button class="btn" id="copylink" type="button">Copiar link para abrir no PC</button>
       </div>
       <div class="code">
@@ -180,15 +238,19 @@ function renderInvite(code, room, base = '') {
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
-${headTags(title, base)}
+${headTags(title, base, ytm ? 'Ouça junto no YouTube Music, todo mundo no mesmo segundo da música.' : undefined)}
 ${STYLE}
 </head>
-<body>
+<body${ytm ? ' class="ytm"' : ''}>
 <main>
   <div class="card">${body}</div>
   <section class="desk">
     <h2>Primeira vez?</h2>
     ${
+      ytm
+        ? `${ytmSteps()}
+    <p>Pronto? Volte aqui e clique em <b>Abrir no YouTube Music e entrar</b>.</p>`
+        : `${
       installerAvailable()
         ? `<a class="dl" href="/download">Baixar o instalador da Jam (Windows)${versions().installer ? ` · v${esc(versions().installer)}` : ''}</a>
     <ol>
@@ -206,7 +268,8 @@ ${STYLE}
       } e coloque em <code>%appdata%\\spicetify\\Extensions\\</code></li>
       <li>Rode <code>spicetify config extensions jam.js</code> e depois <code>spicetify apply</code></li>
     </ol>
-    </details>
+    </details>`
+    }
   </section>
 </main>
 <script>
@@ -268,7 +331,9 @@ ${STYLE}
     <ul class="feat">
       <li><b>Fila compartilhada:</b> todo mundo adiciona música, até pelo "Adicionar à fila" do Spotify.</li>
       <li><b>Sincronia fina:</b> play, pause e troca de faixa chegam juntos em todos os PCs.</li>
-      <li><b>Chat e Jams salvas:</b> converse na Jam e guarde a sua com o mesmo código para sempre.</li>
+      <li><b>Chat e Jams salvas:</b> converse na Jam e guarde a sua com o mesmo código para sempre.</li>${
+        ytmAvailable() ? '\n      <li><b>Usa YouTube Music?</b> Tem uma <a href="/youtube-music">extensão para o navegador</a>.</li>' : ''
+      }
     </ul>
     <p class="mob note" style="color:#fff">Funciona só no Spotify do computador. Abra este site no PC para instalar.</p>
     ${installerAvailable() ? '<p class="desk">O instalador coloca tudo: Spotify (se faltar), Spicetify e a extensão. Precisa de Spotify Premium.</p>' : ''}
@@ -279,4 +344,4 @@ ${STYLE}
 </html>`;
 }
 
-module.exports = { renderHome, versions, renderInvite, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable };
+module.exports = { renderHome, renderYtm, YTM_FILE, ytmAvailable, versions, renderInvite, ASSETS, ASSETS_DIR, MANIFEST, EXT_FILE, extensionAvailable, INSTALLER_FILE, installerAvailable };
