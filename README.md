@@ -8,7 +8,7 @@
 
 Fila compartilhada, chat, Jams salvas e uma sincronia medida em milissegundos, direto no Spotify Desktop.
 
-[![Versão da extensão](https://img.shields.io/badge/extensão-1.25.0-1db954?style=flat-square)](extension/jam.js)
+[![Versão da extensão](https://img.shields.io/badge/extensão-1.25.1-1db954?style=flat-square)](extension/jam.js)
 [![Instalador](https://img.shields.io/badge/instalador-1.5.0-1db954?style=flat-square)](installer/)
 [![Node](https://img.shields.io/badge/node-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](server/)
 [![Spicetify](https://img.shields.io/badge/Spicetify-extensão-ff6b6b?style=flat-square)](https://spicetify.app)
@@ -190,7 +190,7 @@ O `deploy.ps1` publica o EXE em `/download`. Hoje o EXE vai **sem assinatura**; 
 
 - **Extensão:** `// VERSION:` e `const JAM_VERSION` no topo de [extension/jam.js](extension/jam.js). Suba os dois a cada mudança e publique. Quem estiver com a versão velha vê o aviso **"Versão nova da Jam"**.
 - **Instalador:** `version` em [Cargo.toml](installer/src-tauri/Cargo.toml).
-- `GET /version` → `{"extension":"1.25.0","installer":"1.5.0"}`
+- `GET /version` → `{"extension":"1.25.1","installer":"1.5.0"}`
 
 ## 🗂️ Estrutura
 
