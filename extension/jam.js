@@ -2,11 +2,11 @@
 // NAME: Jam para PC
 // AUTHOR: Jota
 // DESCRIPTION: Jam (ouvir junto) no Spotify Desktop e no YouTube Music, com sincronia precisa por relógio do servidor e fila compartilhada.
-// VERSION: 1.25.0
+// VERSION: 1.25.1
 
 (function JamForDesktop() {
   // Versão da extensão. Suba este número a cada mudança: o servidor e o instalador leem daqui.
-  const JAM_VERSION = '1.25.0';
+  const JAM_VERSION = '1.25.1';
   // Espera o Spicetify carregar.
   if (
     !window.Spicetify ||

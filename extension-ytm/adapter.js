@@ -591,13 +591,15 @@
     },
     css: `
   /* Barra lateral à direita, entre o topo e o player. O z-index baixo deixa menus e janelas do site na frente. */
-  #jam-panel{--jam-green:#fff;--jam-green-hover:#d9d9d9;--jam-muted:#aaa;left:auto;right:0;top:64px;bottom:72px;width:360px;max-width:100vw;max-height:none;transform:none;
+  #jam-panel{--jam-green:#fff;--jam-green-hover:#d9d9d9;--jam-muted:#aaa;left:auto;right:0;top:64px;bottom:72px;width:var(--jam-w);max-width:100vw;max-height:none;transform:none;
     box-sizing:border-box;background:#0f0f0f;border:0;border-left:1px solid rgba(255,255,255,.1);border-radius:0;box-shadow:none;z-index:4;font-family:Roboto,"Noto Sans",sans-serif}
+  html{--jam-w:clamp(360px,23vw,460px)}
   html.inactive-player #jam-panel{bottom:0}
   @media (min-width:936px){
-    html.jam-side ytmusic-app-layout>#content,html.jam-side ytmusic-player-page#player-page{box-sizing:border-box;padding-right:360px}
+    html.jam-side ytmusic-app-layout>#content,html.jam-side ytmusic-player-page#player-page{box-sizing:border-box;padding-right:var(--jam-w)}
+    html.jam-side ytmusic-player-page#player-page .content.ytmusic-player-page{padding-right:16px}
   }
-  #jam-panel input{background:#212121}
+  #jam-panel input{background:#2e2e2e}
   #jam-panel input.sw:checked:before{background:#000}
   #jam-panel .mgen span,#jam-panel .update{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.2)}
   #jam-panel .chat-input{border-color:#3a3a3a}
