@@ -93,7 +93,8 @@ A Jam também funciona no **YouTube Music do navegador** (Chrome ou Edge no PC),
 
 1. Abra `seu-servidor/youtube-music` e baixe a extensão, ou monte com `.\deploy\build-ytm.ps1 -Server https://jam.seudominio.com` (sai em `dist\jam-youtube-music`).
 2. Em `chrome://extensions`, ligue o **Modo do desenvolvedor**, clique em **Carregar sem compactação** e escolha a pasta descompactada.
-3. Abra [music.youtube.com](https://music.youtube.com) e clique em **Jam** no topo.
+3. Abra [music.youtube.com](https://music.youtube.com) e clique em **Jam** no topo: a Jam abre como barra lateral.
+4. No menu (⋮) de uma música, álbum ou playlist, use **Adicionar à Jam**.
 
 > [!NOTE]
 > **Sem Premium há anúncios.** O anúncio toca só para quem o recebeu e a Jam segue para os outros. Quando acaba, a pessoa volta sozinha para o ponto certo. A Jam não pula nem bloqueia anúncios.

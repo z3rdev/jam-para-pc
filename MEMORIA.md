@@ -195,6 +195,8 @@ O tratamento das mensagens que chegam ao servidor fica em `server/src/index.js` 
 - **Erro do player** (indisponível, falha do site): avisa, a sala segue, e tenta de novo em 30 s com `loadVideoById` (só `playVideo` não recupera).
 - **Timers:** iframe `timer.html` da extensão com um Worker; a página não deixa criar Worker por Blob. **Trusted Types:** `innerHTML` só por `html()`.
 - **Convite:** `/j/CODIGO` abre `music.youtube.com/#jam=CODIGO`. Em aba já aberta, o adapter pega no `popstate`, porque o site apaga o `#` antes do `hashchange`.
+- **Barra lateral (pedido do dono, no lugar do painel flutuante):** `#jam-panel` fixo à direita, 360 px, entre o topo e o player. A classe `jam-side` no `<html>` encolhe o conteúdo e a página do player (`watchSide()`); abaixo de 936 px de janela ela fica por cima. Lembra se estava aberta (`jam-pc:side`). O `z-index` é 4 **de propósito**: maior que isso, os menus do site abriam escondidos atrás dela.
+- **"Adicionar à Jam" no menu do site** (`hookMenu()`): entra no topo do menu ⋮/botão direito sempre que ele tem "Adicionar à fila", usa o alvo desse item (`queueTarget`) e busca as músicas por conta própria. Fora da Jam, abre a barra para criar uma. "Adicionar à fila" e "Tocar a seguir" do site continuam indo para a Jam.
 - **Várias abas:** o Web Lock `jam-pc` deixa só a primeira voltar sozinha para a sala.
 
 ### Fila nativa do Spotify

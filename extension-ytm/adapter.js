@@ -76,11 +76,11 @@
     if (cache.size > 600) cache.delete(cache.keys().next().value);
     return item;
   }
-  async function fetchItems(ids) {
+  async function fetchItems(ids, playlistId) {
     const net = (app() || {}).networkManager;
     if (!net) return [];
     const Q = queueState();
-    const r = await net.fetch('/music/get_queue', { queueContextParams: (Q && Q.queueContextParams) || '', videoIds: ids });
+    const r = await net.fetch('/music/get_queue', { queueContextParams: (Q && Q.queueContextParams) || '', ...(playlistId ? { playlistId } : { videoIds: ids }) });
     return ((r && r.queueDatas) || []).map((d) => remember(d.content)).filter(Boolean);
   }
   const within = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('demorou demais')), ms))]);
@@ -206,6 +206,8 @@
     hookPlayer();
     hookStore();
     hookButton();
+    watchMenu();
+    watchSide();
     const p = mp();
     if (!p) return;
     const id = videoId();
@@ -387,6 +389,63 @@
     };
   }
 
+  // "Adicionar à Jam" no menu (⋮ ou botão direito) do site: música, álbum ou playlist. O alvo vem do
+  // "Adicionar à fila" do próprio menu, mas a busca é nossa, para avisar quando falha.
+  const JAM_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Zm0 2c-3.3 0-7 1.7-7 4.5V20h14v-2.5C16 14.7 12.3 13 9 13Zm10-5V5h-2v3h-3v2h3v3h2v-3h3V8h-3Z"/></svg>';
+  const queueAddOf = (el) => ((el.data || {}).serviceEndpoint || {}).queueAddEndpoint;
+  let menuItem = null;
+  let menuChain = Promise.resolve(); // a ordem na fila é a ordem dos cliques
+  function addToJam() {
+    const popup = menuItem.closest('ytmusic-menu-popup-renderer');
+    const adds = popup ? [...popup.querySelectorAll('ytmusic-menu-service-item-renderer')].map(queueAddOf).filter(Boolean) : [];
+    const target = (adds.find((q) => q.queueInsertPosition === 'INSERT_AT_END') || adds[0] || {}).queueTarget || {};
+    const drop = popup && popup.closest('tp-yt-iron-dropdown');
+    if (drop && drop.close) drop.close();
+    if (!HOST.inJam || !HOST.inJam()) {
+      toast('Jam: entre ou crie uma Jam primeiro', true);
+      if (onButton && !panelOpen()) onButton();
+      return;
+    }
+    const { videoId: id, playlistId } = target;
+    const loading = (id || playlistId ? within(fetchItems([id], id ? null : playlistId), 15000) : Promise.resolve([])).catch(() => []);
+    menuChain = menuChain.then(async () => {
+      const items = await loading;
+      if (items.length) offerToJam(items, false);
+      else toast('Jam: não consegui adicionar. Tente de novo.', true);
+    });
+  }
+  function hookMenu() {
+    const native = [...document.querySelectorAll('ytmusic-menu-popup-renderer ytmusic-menu-service-item-renderer')].find((el) => queueAddOf(el));
+    if (!native) return menuItem && menuItem.remove();
+    if (!menuItem) {
+      menuItem = document.createElement('div');
+      menuItem.id = 'jam-menu-add';
+      menuItem.setAttribute('role', 'menuitem');
+      menuItem.tabIndex = -1;
+      menuItem.innerHTML = policy.createHTML(JAM_ICON);
+      menuItem.append('Adicionar à Jam');
+      menuItem.addEventListener('click', (e) => {
+        e.stopPropagation();
+        addToJam();
+      });
+      menuItem.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        e.stopPropagation();
+        addToJam();
+      });
+    }
+    if (native.parentNode.firstElementChild !== menuItem) native.parentNode.prepend(menuItem);
+  }
+  let menuBox = null;
+  function watchMenu() {
+    const box = document.querySelector('ytmusic-popup-container');
+    if (!box || box === menuBox) return;
+    menuBox = box;
+    new MutationObserver(hookMenu).observe(box, { childList: true, subtree: true });
+    hookMenu();
+  }
+
   // O que o site vai tocar depois da atual (fila dele e, no fim, as recomendações), no formato do Spotify.
   Object.defineProperty(localQueue, '_queue', {
     get() {
@@ -431,6 +490,23 @@
     if (box) box.prepend(button);
   }
   const panelOpen = () => !!document.querySelector('#jam-panel.open');
+  // Barra lateral: o site encolhe para caber ao lado, e ela volta aberta se estava aberta.
+  const SIDE_KEY = 'jam-pc:side';
+  let sidePanel = null;
+  function watchSide() {
+    const el = document.getElementById('jam-panel');
+    if (!el || el === sidePanel) return;
+    sidePanel = el;
+    const apply = () => {
+      const open = el.classList.contains('open');
+      if (document.documentElement.classList.contains('jam-side') === open) return;
+      document.documentElement.classList.toggle('jam-side', open);
+      localStorage.setItem(SIDE_KEY, open ? '1' : '0');
+      window.dispatchEvent(new Event('resize')); // o site recalcula o vídeo e os carrosséis
+    };
+    new MutationObserver(apply).observe(el, { attributes: true, attributeFilter: ['class'] });
+    apply();
+  }
   window.addEventListener('message', (e) => {
     if (e.source !== window || !e.data || !e.data.jamPc || !onButton) return;
     if (e.data.jamPc === 'toggle' || !panelOpen()) onButton();
@@ -463,7 +539,7 @@
     refineDuration: true,
     updatePath: '/youtube-music',
     updateHint: 'Baixe de novo e recarregue a extensão.',
-    addHint: 'Use "Adicionar à fila" ou "Tocar a seguir" no menu (⋮) de uma música, álbum ou playlist: tudo vem para a Jam.',
+    addHint: 'Use "Adicionar à Jam" no menu (⋮) de uma música, álbum ou playlist. "Tocar a seguir" também vem para a Jam.',
     inJam: null, // o jam.js preenche
     busy: adOn,
     stalled() {
@@ -514,14 +590,20 @@
       return w;
     },
     css: `
-  /* Visual do YouTube Music: painel à direita, botões brancos. */
-  #jam-panel{--jam-green:#fff;--jam-green-hover:#d9d9d9;--jam-muted:#aaa;left:auto;right:16px;transform:none;top:72px;max-height:calc(100vh - 160px);
-    background:#212121;border:1px solid rgba(255,255,255,.1);border-radius:12px;z-index:2100;font-family:Roboto,"Noto Sans",sans-serif}
-  #jam-panel input{background:#0f0f0f}
+  /* Barra lateral à direita, entre o topo e o player. O z-index baixo deixa menus e janelas do site na frente. */
+  #jam-panel{--jam-green:#fff;--jam-green-hover:#d9d9d9;--jam-muted:#aaa;left:auto;right:0;top:64px;bottom:72px;width:360px;max-width:100vw;max-height:none;transform:none;
+    box-sizing:border-box;background:#0f0f0f;border:0;border-left:1px solid rgba(255,255,255,.1);border-radius:0;box-shadow:none;z-index:4;font-family:Roboto,"Noto Sans",sans-serif}
+  html.inactive-player #jam-panel{bottom:0}
+  @media (min-width:936px){
+    html.jam-side ytmusic-app-layout>#content,html.jam-side ytmusic-player-page#player-page{box-sizing:border-box;padding-right:360px}
+  }
+  #jam-panel input{background:#212121}
   #jam-panel input.sw:checked:before{background:#000}
   #jam-panel .mgen span,#jam-panel .update{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.2)}
   #jam-panel .chat-input{border-color:#3a3a3a}
   #jam-top{display:inline-flex;align-items:center;gap:6px;background:none;border:0;color:#fff;font:500 14px Roboto,sans-serif;cursor:pointer;padding:8px 12px;margin-right:4px;border-radius:999px}
+  #jam-menu-add{display:flex;align-items:center;gap:16px;height:48px;padding:0 16px;box-sizing:border-box;color:#fff;font:400 14px Roboto,"Noto Sans",sans-serif;cursor:pointer;white-space:nowrap}
+  #jam-menu-add:hover,#jam-menu-add:focus{background:rgba(255,255,255,.1);outline:none}
   #jam-top:hover{background:rgba(255,255,255,.1)}
   #jam-top:focus-visible,#jam-click:focus-visible{outline:2px solid #fff;outline-offset:2px}
   #jam-toasts{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:8px;z-index:2300;pointer-events:none}
@@ -575,7 +657,7 @@
             button.append(label);
             button.addEventListener('click', onClick);
             hookButton();
-            if (openOnLoad) setTimeout(onClick, 0); // o jam.js ainda está montando o painel
+            if (openOnLoad || localStorage.getItem(SIDE_KEY) === '1') setTimeout(() => panelOpen() || onClick(), 0); // o jam.js ainda está montando o painel
           }
         },
       },
